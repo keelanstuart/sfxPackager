@@ -1,0 +1,21 @@
+{
+  "name": "sfxPackager",
+  "tagline": "Installer Construction Kit.",
+  "glyph": "Î",
+  "glyphFontFamily": "Webdings",
+  "glyphFontSize": 48,
+  "glyphWeight": "180",
+  "glyphColor": "foreground",
+  "glyphAsPath": true,
+  "screenshots": ["samples/example_packager2.png", "samples/example_license1.png"],
+  "background": "#321711",
+  "foreground": "#E6EDF3",
+  "accent": "#A08080",
+  "accent2": "#200810",
+  "holdSeconds": 4,
+  "transitionSeconds": 0.8,
+  "fit": "cover",
+  "animation": "fade",
+  "borderWidth": 6,
+  "output": "sfxPackager.svg"
+}
