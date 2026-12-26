@@ -15,6 +15,7 @@ extern void scIsDirectory(CScriptVar *c, void *userdata);
 extern void scIsDirectoryEmpty(CScriptVar *c, void *userdata);
 extern void scCreateSymbolicLink(CScriptVar *c, void *userdata);
 extern void scCreateShortcut(CScriptVar *c, void *userdata);
+extern void scCreateUninstallShortcut(CScriptVar *c, void *userdata);
 extern void scGetGlobalEnvironmentVariable(CScriptVar *c, void *userdata);
 extern void scSetGlobalEnvironmentVariable(CScriptVar *c, void *userdata);
 extern void scRegistryKeyValueExists(CScriptVar *c, void *userdata);

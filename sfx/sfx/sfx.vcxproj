@@ -42,7 +42,7 @@
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
     <UseOfMfc>Static</UseOfMfc>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
@@ -64,7 +64,7 @@
     <LinkIncremental>true</LinkIncremental>
     <OutDir>$(SolutionDir)bin\</OutDir>
     <IntDir>$(ProjectDir)obj\$(Configuration)$(PlatformArchitecture)\</IntDir>
-    <TargetName>$(ProjectName)</TargetName>
+    <TargetName>$(ProjectName)$(PlatformArchitecture)$(ShortConfiguration)</TargetName>
     <IncludePath>$(VC_IncludePath);$(WindowsSDK_IncludePath);$(SolutionDir)sfxPackager\third-party\GenIO\Include;$(SolutionDir)sfxPackager\third-party\PowerProps\Include;$(SolutionDir)sfxPackager</IncludePath>
     <LibraryPath>$(VC_LibraryPath_x64);$(WindowsSDK_LibraryPath_x64);$(SolutionDir)lib</LibraryPath>
   </PropertyGroup>
@@ -72,7 +72,7 @@
     <LinkIncremental>false</LinkIncremental>
     <OutDir>$(SolutionDir)bin\</OutDir>
     <IntDir>$(ProjectDir)obj\$(Configuration)$(PlatformArchitecture)\</IntDir>
-    <TargetName>$(ProjectName)</TargetName>
+    <TargetName>$(ProjectName)$(PlatformArchitecture)$(ShortConfiguration)</TargetName>
     <IncludePath>$(VC_IncludePath);$(WindowsSDK_IncludePath);$(SolutionDir)sfxPackager\third-party\GenIO\Include;$(SolutionDir)sfxPackager\third-party\PowerProps\Include;$(SolutionDir)sfxPackager</IncludePath>
     <LibraryPath>$(VC_LibraryPath_x64);$(WindowsSDK_LibraryPath_x64);$(SolutionDir)lib</LibraryPath>
   </PropertyGroup>
@@ -80,7 +80,7 @@
     <LinkIncremental>false</LinkIncremental>
     <OutDir>$(SolutionDir)bin\</OutDir>
     <IntDir>$(ProjectDir)obj\$(Configuration)$(PlatformArchitecture)\</IntDir>
-    <TargetName>$(ProjectName)</TargetName>
+    <TargetName>$(ProjectName)$(PlatformArchitecture)$(ShortConfiguration)</TargetName>
     <IncludePath>$(VC_IncludePath);$(WindowsSDK_IncludePath);$(SolutionDir)sfxPackager\third-party\GenIO\Include;$(SolutionDir)sfxPackager\third-party\PowerProps\Include;$(SolutionDir)sfxPackager</IncludePath>
     <LibraryPath>$(VC_LibraryPath_x64);$(WindowsSDK_LibraryPath_x64);$(SolutionDir)lib</LibraryPath>
   </PropertyGroup>
@@ -224,6 +224,7 @@
     <ClInclude Include="..\sfxPackager\wtfpropertygridtooltipctrl.h" />
     <ClInclude Include="..\sfxPackager\wtfvslistbox.h" />
     <ClInclude Include="HttpDownload.h" />
+    <ClInclude Include="InstallJournal.h" />
     <ClInclude Include="LicenseAcceptanceDlg.h" />
     <ClInclude Include="LicenseEntryDlg.h" />
     <ClInclude Include="FinishDlg.h" />
@@ -251,6 +252,9 @@
     <ClCompile Include="..\sfxPackager\wtfpropertygridtooltipctrl.cpp" />
     <ClCompile Include="..\sfxPackager\wtfvslistbox.cpp" />
     <ClCompile Include="HttpDownload.cpp" />
+    <ClCompile Include="InstallJournal.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="LicenseAcceptanceDlg.cpp" />
     <ClCompile Include="LicenseEntryDlg.cpp" />
     <ClCompile Include="FinishDlg.cpp" />
@@ -274,6 +278,21 @@
   <ItemGroup>
     <ResourceCompile Include="sfx.rc" />
   </ItemGroup>
+  <PropertyGroup>
+    <SfxUninstallerDirectory Condition="'$(SfxUninstallerDirectory)'==''">$(ProjectDir)..\bin\$(Configuration)</SfxUninstallerDirectory>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SfxUsePreSignedUninstaller)'!='true'">
+    <ProjectReference Include="..\sfxUninstall\sfxUninstall.vcxproj">
+      <Project>{DD0D03A8-0075-4A5E-8706-A544035A25FD}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <ItemDefinitionGroup>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(SfxUninstallerDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

@@ -606,7 +606,7 @@ bool sFileBlock::WriteUncompressedData(HANDLE hOut)
 {
 	DWORD bw;
 
-	if (WriteFile(hOut, m_BufU, m_Header.m_SizeU, &bw, NULL))
+	if (WriteFile(hOut, m_BufU, m_Header.m_SizeU, &bw, NULL) && bw == m_Header.m_SizeU)
 	{
 		return true;
 	}
@@ -996,7 +996,7 @@ IExtractor::EXTRACT_RESULT CFastLZExtractor::ExtractFile(size_t file_idx, tstrin
 			_tcscpy_s(path, MAX_PATH, cvtpath.c_str());
 		}
 
-		if (!test_only)
+		if (!test_only && !m_PrepareOutput)
 			if (!FLZACreateDirectories(path))
 				return IExtractor::ER_UNKNOWN_ERROR;
 
@@ -1005,7 +1005,7 @@ IExtractor::EXTRACT_RESULT CFastLZExtractor::ExtractFile(size_t file_idx, tstrin
 	}
 	else
 	{
-		_tcscat_s(path, MAX_PATH, override_filename);
+		_tcscpy_s(path, MAX_PATH, override_filename);
 	}
 
 	if (output_filename)
@@ -1018,7 +1018,20 @@ IExtractor::EXTRACT_RESULT CFastLZExtractor::ExtractFile(size_t file_idx, tstrin
 
 	HANDLE hf = INVALID_HANDLE_VALUE;
 	if (!test_only)
-		hf = CreateFile(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, append ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	{
+		if (m_PrepareOutput && !m_PrepareOutput(m_OutputContext, path))
+			return ER_UNKNOWN_ERROR;
+		// CREATE_ALWAYS reports ERROR_ALREADY_EXISTS when it replaced a file.
+		hf = CreateFile(path, GENERIC_WRITE | (m_RecordOutput ? FILE_READ_ATTRIBUTES : 0), FILE_SHARE_READ, NULL,
+			append ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		DWORD createStatus = GetLastError();
+		if (hf != INVALID_HANDLE_VALUE && !append && createStatus != ERROR_ALREADY_EXISTS && m_RecordOutput &&
+			!m_RecordOutput(m_OutputContext, path, hf))
+		{
+			CloseHandle(hf);
+			return ER_UNKNOWN_ERROR;
+		}
+	}
 
 	if ((hf != INVALID_HANDLE_VALUE) || test_only)
 	{
@@ -1028,18 +1041,18 @@ IExtractor::EXTRACT_RESULT CFastLZExtractor::ExtractFile(size_t file_idx, tstrin
 		SFileBlock b;
 		for (UINT32 i = 0; i < fte.m_BlockCount; i++)
 		{
-			b.ReadCompressedData(m_pah->GetHandle());
+			if (!b.ReadCompressedData(m_pah->GetHandle())) { ret = ER_UNKNOWN_ERROR; break; }
 			if (m_Flags & EF_ENCRYPTED)
 				b.CryptData(m_EncryptionKey, fte.m_UncompressedSize);
 
 			b.DecompressData();
 			if (!test_only)
 			{
-				b.WriteUncompressedData(hf);
+				if (!b.WriteUncompressedData(hf)) { ret = ER_UNKNOWN_ERROR; break; }
 			}
 		}
 
-		if (fte.m_Flags & SFileTableEntry::FTEFLAG_CONTINUED)
+		if (ret == ER_OK && (fte.m_Flags & SFileTableEntry::FTEFLAG_CONTINUED))
 			ret = IExtractor::ER_SPAN;
 
 		if (!test_only)

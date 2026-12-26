@@ -21,6 +21,7 @@
 
 #include "resource.h"		// main symbols
 #include "TinyJS.h"
+#include "InstallJournal.h"
 #include "LicenseEntryDlg.h"
 #include "LicenseAcceptanceDlg.h"
 #include <optional>
@@ -58,6 +59,7 @@ public:
 	props::IPropertySet *m_Props;
 
 	CTinyJS m_js;
+	CInstallJournal m_InstallJournal;
 
 	CLicenseKeyEntryDlg *m_LicenseDlg;
 	CLicenseAcceptanceDlg *m_LicenseAcceptanceDlg;

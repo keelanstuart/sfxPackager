@@ -7,6 +7,7 @@
 <powerprops:property id="ADMN" type="BOOLEAN">no</powerprops:property>
 <powerprops:property id="BOOT" type="BOOLEAN">no</powerprops:property>
 <powerprops:property id="CBSZ" type="ENUM">Default,Smallest,Smaller,Small,Normal,Large,Larger,Largest:1</powerprops:property>
+<powerprops:property id="CPNY" type="STRING">Keelan Stuart</powerprops:property>
 <powerprops:property id="CPTN" type="STRING">sfxPackager Setup</powerprops:property>
 <powerprops:property id="DDST" type="STRING">C:\Program Files\sfxPackager</powerprops:property>
 <powerprops:property id="ENEX" type="BOOLEAN">yes</powerprops:property>
@@ -18,6 +19,7 @@
 <powerprops:property id="OPMD" type="ENUM">Self-Extracting Executable,Executable With External Data:0</powerprops:property>
 <powerprops:property id="OUTP" type="STRING">sfxPackagerSetup.exe</powerprops:property>
 <powerprops:property id="PASS" type="STRING"></powerprops:property>
+<powerprops:property id="UNIN" type="BOOLEAN">yes</powerprops:property>
 <powerprops:property id="VCPY" type="STRING">Copyright © 2013-2026, Keelan Stuart. All Rights Reserved.</powerprops:property>
 <powerprops:property id="VDSC" type="STRING">sfxPackager Setup Application</powerprops:property>
 <powerprops:property id="VERS" type="STRING">.\sfx\bin\sfxPackager64.exe</powerprops:property>
@@ -132,7 +134,11 @@
 
 <script type="postfile">function CreateStartMenuEntry(lnk_name, description){	CreateShortcut(&quot;%APPDATA%/Microsoft/Windows/Start Menu/Programs/sfxPackager/&quot;+ lnk_name, FILEPATH, &quot;&quot;, BASEPATH, description, 1, FILEPATH, 0);	Echo(&quot;Created Start Menu shortcut...\n&quot;);}</script>
 
-<script type="postinstall"></script>
+<script type="postinstall">if (INSTALLOK == 1)
+{
+	CreateUninstallShortcut(&quot;sfxPackager&quot;);
+}
+</script>
 
 </scripts>
 

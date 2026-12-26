@@ -39,7 +39,7 @@ public:
     struct IntrinsicFunction
     {
         CString name;          // Case-sensitive; qualified names are supported.
-        CString parameters;    // For example: "hobj, name, recursive"; no parentheses.
+        CString parameters;    // "name[:type[modifier]][(description)][=default], ..."
         CString description;   // Optional help, shown in the functions window.
     };
 

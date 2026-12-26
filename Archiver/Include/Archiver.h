@@ -188,4 +188,9 @@ public:
 
 	// Sets the base output path of the extractor
 	virtual void SetBaseOutputPath(const TCHAR *path) = NULL;
+
+	// Optional installer callbacks; no journal dependency in Archiver.
+	using PrepareOutput = bool (*)(void*, const TCHAR*);
+	using RecordOutput = bool (*)(void*, const TCHAR*, HANDLE);
+	virtual void SetOutputObserver(PrepareOutput prepare, RecordOutput record, void* context) {}
 };

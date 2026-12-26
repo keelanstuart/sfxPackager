@@ -169,6 +169,8 @@ public:
 	virtual EXTRACT_RESULT ExtractFile(size_t file_idx, tstring *output_filename = NULL, const TCHAR *override_filename = NULL, bool test_only = false);
 
 	virtual void SetBaseOutputPath(const TCHAR *path);
+	void SetOutputObserver(PrepareOutput prepare, RecordOutput record, void* context) override
+	{ m_PrepareOutput = prepare; m_RecordOutput = record; m_OutputContext = context; }
 
 	bool DecryptionFailed() { return (m_Flags & EF_FAILED_DECRYPTION); }
 
@@ -187,5 +189,8 @@ protected:
 	IArchiveHandle *m_pah;
 
 	TCHAR m_BasePath[MAX_PATH];
+	PrepareOutput m_PrepareOutput = nullptr;
+	RecordOutput m_RecordOutput = nullptr;
+	void* m_OutputContext = nullptr;
 };
 

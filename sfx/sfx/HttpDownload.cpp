@@ -9,6 +9,7 @@ All other copyrighted material contained herein is noted and rights attributed t
 
 #include "stdafx.h"
 #include "HttpDownload.h"
+#include "sfx.h"
 #include <shlwapi.h>
 
 #include <fcntl.h>
@@ -85,7 +86,7 @@ bool CHttpDownloader::DownloadHttpFile(const TCHAR *szUrl, const TCHAR *szDestFi
 
 		PathRemoveFileSpec(fpath);
 
-		if (fpath[0])
+		if (fpath[0] && !theApp.m_InstallJournal.Active())
 			FLZACreateDirectories(fpath);
 	}
 	else
@@ -93,6 +94,9 @@ bool CHttpDownloader::DownloadHttpFile(const TCHAR *szUrl, const TCHAR *szDestFi
 		_tcscpy_s(fname, PathFindFileName(szUrl));
 		szDestFile = fname;
 	}
+
+	if (theApp.m_InstallJournal.Active() && !theApp.m_InstallJournal.PrepareFile(szDestFile))
+		return false;
 
 	m_hUrl = NULL;
 	m_bTxStarted = false;
@@ -103,7 +107,13 @@ bool CHttpDownloader::DownloadHttpFile(const TCHAR *szUrl, const TCHAR *szDestFi
 	{
 		if (PathFileExists(url.c_str()))
 		{
-			return CopyFile(url.c_str(), szDestFile, false);
+			if (!theApp.m_InstallJournal.Active())
+				return CopyFile(url.c_str(), szDestFile, false);
+			if (CopyFile(url.c_str(), szDestFile, TRUE))
+				return theApp.m_InstallJournal.RecordFile(szDestFile);
+			if (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS)
+				return CopyFile(url.c_str(), szDestFile, FALSE);
+			return false;
 		}
 	}
 
@@ -181,7 +191,15 @@ bool CHttpDownloader::DownloadHttpFile(const TCHAR *szUrl, const TCHAR *szDestFi
 
 					// If a destination file was specified, then create the file handle
 					if (szDestFile)
-						hfile = CreateFile(szDestFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | ((m_DLFlags & DLFLAG_ASYNC_WRITE) ? (FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED) : 0), NULL);
+						hfile = CreateFile(szDestFile, GENERIC_WRITE | (theApp.m_InstallJournal.Active() ? FILE_READ_ATTRIBUTES : 0), 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | ((m_DLFlags & DLFLAG_ASYNC_WRITE) ? (FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED) : 0), NULL);
+						DWORD createStatus = GetLastError();
+						if (hfile != INVALID_HANDLE_VALUE && createStatus != ERROR_ALREADY_EXISTS && theApp.m_InstallJournal.Active() &&
+							!theApp.m_InstallJournal.RecordFile(szDestFile, hfile))
+						{
+							CloseHandle(hfile);
+							hfile = INVALID_HANDLE_VALUE;
+						}
+
 
 					if (hfile != INVALID_HANDLE_VALUE)
 					{
@@ -350,7 +368,7 @@ bool CHttpDownloader::DownloadHttpFile(const TCHAR *szUrl, const TCHAR *szDestFi
 		CloseHandle(hfile);
 	}
 
-	if (aborted)
+	if (aborted && !theApp.m_InstallJournal.Active())
 		DeleteFile(fname);
 
 	return retval;

@@ -1,6 +1,13 @@
 #include "stdafx.h"
 
 #include "JsRichEditCtrl.h"
+#include "PropertyGrid.h"
+#include <functional>
+#include <memory>
+#include <sstream>
+#include <iomanip>
+#include <locale>
+#include <cmath>
 #include <Pool.h>
 #include <afxdlgs.h>
 #include <richedit.h>
@@ -363,6 +370,8 @@ namespace
     constexpr UINT CmdColors = 1009;
     constexpr UINT CmdFunctions = 1010;
 
+    class FunctionWizard;
+
     const TCHAR* const ColorNames[] =
     {
         _T("Background"), _T("Plain text"), _T("Keywords"), _T("Numbers"),
@@ -432,6 +441,14 @@ struct CJsRichEditCtrl::Impl
 					return TRUE;
 				}
 
+				if (!control && !shift && !alt && message->wParam == VK_TAB)
+				{
+					// MFC can consume Tab as focus navigation before Rich Edit sees it.
+					// Route it through our character handler exactly once.
+					SendMessage(WM_CHAR, _T('\t'), message->lParam);
+					return TRUE;
+				}
+
 				if (!alt && message->wParam == VK_DELETE)
 				{
 					// deliver to our WindowProc and then the native Rich Edit before the host consumes the key
@@ -450,18 +467,17 @@ struct CJsRichEditCtrl::Impl
         LRESULT WindowProc(UINT message, WPARAM wParam, LPARAM lParam) override;
     };
 
-    struct Popup : CWnd
+    struct ColorPopup : CWnd
     {
         Impl* host = nullptr;
-        bool colors = false;
 
 		struct List : CListBox
         {
-            Popup* popup = nullptr;
+            ColorPopup* popup = nullptr;
             LRESULT WindowProc(UINT message, WPARAM wParam, LPARAM lParam) override
             {
                 const LRESULT result = CListBox::WindowProc(message, wParam, lParam);
-                if (popup && popup->colors && message == WM_LBUTTONUP)
+                if (popup && message == WM_LBUTTONUP)
                 {
                     const CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
 
@@ -479,18 +495,15 @@ struct CJsRichEditCtrl::Impl
         };
 
 		List list;
-        CEdit search;
         CStatic help;
         CButton primary;
         CButton secondary;
         CButton defaults;
         CButton close;
-        std::vector<size_t> indices;
-        void Open(bool colorMode);
+        void Open();
         void Layout();
         void Populate();
         void UpdateHelp();
-        void InsertFunction();
         BOOL PreTranslateMessage(MSG* message) override;
         LRESULT WindowProc(UINT message, WPARAM wParam, LPARAM lParam) override;
     };
@@ -499,8 +512,8 @@ struct CJsRichEditCtrl::Impl
     Edit edit;
     Gutter gutter;
     CStatusBarCtrl status;
-    Popup colorPopup;
-    Popup functionPopup;
+    ColorPopup colorPopup;
+    FunctionWizard* functionWizard = nullptr; // Owned by this Impl; UI thread only.
     CFont editorFont;
     CFont uiFont;
     CFont glyphFont;
@@ -566,7 +579,6 @@ struct CJsRichEditCtrl::Impl
         edit.host = this;
         gutter.host = this;
         colorPopup.host = this;
-        functionPopup.host = this;
     }
 
     ~Impl()
@@ -608,6 +620,11 @@ struct CJsRichEditCtrl::Impl
     void PaintGutter();
     int HitLine(CPoint point) const;
     void ContextMenu(CPoint screenPoint, CWnd* source);
+    bool IsFunctionWizardVisible() const;
+    void ToggleFunctionWizard();
+    void DestroyFunctionWizard();
+    void SyncFunctionWizard(bool editorVisible);
+    void RefreshFunctionWizardRegistry();
 };
 
 bool CJsRichEditCtrl::Impl::Initialize()
@@ -695,8 +712,7 @@ void CJsRichEditCtrl::Impl::Stop()
 	if (colorPopup.GetSafeHwnd())
         colorPopup.DestroyWindow();
 
-	if (functionPopup.GetSafeHwnd())
-        functionPopup.DestroyWindow();
+    DestroyFunctionWizard();
 
 	if (pool)
     {
@@ -1013,10 +1029,11 @@ void CJsRichEditCtrl::Impl::Tick()
         {
             if (colorPopup.GetSafeHwnd())
                 colorPopup.ShowWindow(SW_HIDE);
-            if (functionPopup.GetSafeHwnd())
-                functionPopup.ShowWindow(SW_HIDE);
+
         }
     }
+
+    SyncFunctionWizard(visible);
 
 	if (!visible)
         return;
@@ -1307,6 +1324,18 @@ LRESULT CJsRichEditCtrl::Impl::Edit::WindowProc(UINT message, WPARAM wParam, LPA
 	if (message == WM_GETDLGCODE)
         return CRichEditCtrl::WindowProc(message, wParam, lParam) | DLGC_WANTTAB | DLGC_WANTCHARS;
 
+    if (message == WM_CHAR && wParam == _T('\t') &&
+        !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+        !(GetKeyState(VK_SHIFT) & 0x8000))
+    {
+        // Insert an actual tab, rather than moving focus or depending on
+        // the default Rich Edit dialog-key handling. EM_REPLACESEL passes
+        // through this subclass and records the correct edit/breakpoint range.
+        if (!(GetStyle() & ES_READONLY))
+            ::SendMessageW(GetSafeHwnd(), EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\t"));
+        return 0;
+    }
+
 	if (message == WM_KEYDOWN && wParam == VK_F9)
     {
         host->owner.ToggleBreakpoint(LineAt(host->lines, host->Caret()));
@@ -1407,9 +1436,10 @@ void CJsRichEditCtrl::Impl::ContextMenu(CPoint screenPoint, CWnd* source)
         CmdBreakpoint, _T("Toggle &breakpoint\tF9"));
     menu.AppendMenu(MF_SEPARATOR);
     add(CmdColors, _T("&Colors..."), true);
-    add(CmdFunctions, _T("Intrinsic &functions..."), true);
-    owner.BuildContextMenu(menu);
-    const UINT command = static_cast<UINT>(menu.TrackPopupMenu(
+	owner.BuildContextMenu(menu);
+	menu.AppendMenu(MF_STRING | (IsFunctionWizardVisible() ? MF_CHECKED : MF_UNCHECKED),
+					CmdFunctions, _T("Intrinsic &functions"));
+	const UINT command = static_cast<UINT>(menu.TrackPopupMenu(
         TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPoint.x, screenPoint.y, &owner));
 
     if (command >= ContextMenuCommandFirst && command <= ContextMenuCommandLast &&
@@ -1460,9 +1490,8 @@ void CJsRichEditCtrl::Impl::ContextMenu(CPoint screenPoint, CWnd* source)
     }
 }
 
-void CJsRichEditCtrl::Impl::Popup::Open(bool colorMode)
+void CJsRichEditCtrl::Impl::ColorPopup::Open()
 {
-    colors = colorMode;
     if (!GetSafeHwnd())
     {
         const CString cls = AfxRegisterWndClass(CS_DBLCLKS, LoadCursor(nullptr, IDC_ARROW),
@@ -1472,7 +1501,7 @@ void CJsRichEditCtrl::Impl::Popup::Open(bool colorMode)
         host->owner.GetWindowRect(&bounds);
         bounds.left += host->Scale(30);
         bounds.top += host->Scale(30);
-        bounds.right = bounds.left + host->Scale(colors ? 420 : 680);
+        bounds.right = bounds.left + host->Scale(420);
         bounds.bottom = bounds.top + host->Scale(400);
         MONITORINFO monitor = { sizeof(monitor) };
 
@@ -1492,7 +1521,7 @@ void CJsRichEditCtrl::Impl::Popup::Open(bool colorMode)
         }
 
 		if (!CreateEx(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT, cls,
-					  colors ? _T("Script colors") : _T("Intrinsic functions"),
+					  _T("Script colors"),
 					  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
 					  bounds, &host->owner, 0))
 		{
@@ -1505,151 +1534,1352 @@ void CJsRichEditCtrl::Impl::Popup::Open(bool colorMode)
     ShowWindow(SW_SHOWNORMAL);
     SetForegroundWindow();
 
-	if (colors)
-        list.SetFocus();
-    else
-        search.SetFocus();
+	list.SetFocus();
 }
 
-void CJsRichEditCtrl::Impl::Popup::Layout()
+void CJsRichEditCtrl::Impl::ColorPopup::Layout()
 {
     if (!list.GetSafeHwnd())
         return;
 
-	CRect rect;
+    CRect rect;
     GetClientRect(&rect);
-
-	const int gap = host->Scale(10);
+    const int gap = host->Scale(10);
     const int buttonHeight = host->Scale(28);
     const int width = (std::max)(0, rect.Width() - 2 * gap);
-    const int listTop = colors ? gap : gap + buttonHeight + gap;
-    const int helpHeight = host->Scale(colors ? 48 : 72);
-    const int helpTop = (std::max)(listTop, rect.Height() - gap * 3 - buttonHeight - helpHeight);
-    list.MoveWindow(gap, listTop, width, (std::max)(0, helpTop - gap - listTop));
+    const int helpHeight = host->Scale(48);
+    const int helpTop = (std::max)(gap, rect.Height() - gap * 3 - buttonHeight - helpHeight);
+    list.MoveWindow(gap, gap, width, (std::max)(0, helpTop - 2 * gap));
     help.MoveWindow(gap, helpTop, width, helpHeight);
     const int y = rect.Height() - gap - buttonHeight;
-
-	if (colors)
-    {
-        const int buttonWidth = (std::max)(0, (width - gap * 3) / 4);
-        primary.MoveWindow(gap, y, buttonWidth, buttonHeight);
-        secondary.MoveWindow(gap * 2 + buttonWidth, y, buttonWidth, buttonHeight);
-        defaults.MoveWindow(gap * 3 + buttonWidth * 2, y, buttonWidth, buttonHeight);
-        close.MoveWindow(gap * 4 + buttonWidth * 3, y, buttonWidth, buttonHeight);
-    }
-    else
-    {
-        search.MoveWindow(gap, gap, width, buttonHeight);
-        primary.MoveWindow(gap, y, host->Scale(130), buttonHeight);
-        close.MoveWindow((std::max)(gap, rect.Width() - gap - host->Scale(90)), y,
-            host->Scale(90), buttonHeight);
-    }
+    const int buttonWidth = (std::max)(0, (width - gap * 3) / 4);
+    primary.MoveWindow(gap, y, buttonWidth, buttonHeight);
+    secondary.MoveWindow(gap * 2 + buttonWidth, y, buttonWidth, buttonHeight);
+    defaults.MoveWindow(gap * 3 + buttonWidth * 2, y, buttonWidth, buttonHeight);
+    close.MoveWindow(gap * 4 + buttonWidth * 3, y, buttonWidth, buttonHeight);
 }
 
-void CJsRichEditCtrl::Impl::Popup::Populate()
+void CJsRichEditCtrl::Impl::ColorPopup::Populate()
 {
     const int previous = list.GetCurSel();
     list.ResetContent();
-    indices.clear();
-
-	if (colors)
-    {
-        for (const auto* name : ColorNames)
-            list.AddString(name);
-    }
-    else
-    {
-        CString filter;
-        search.GetWindowText(filter);
-        filter.MakeLower();
-
-		for (size_t i = 0; i < host->intrinsics.size(); i++)
-        {
-            const auto &entry = host->intrinsics[i];
-            CString signature = entry.name + _T("(") + entry.parameters + _T(")");
-            CString searchable = signature + _T(" ") + entry.description;
-            searchable.MakeLower();
-
-			if (!filter.IsEmpty() && searchable.Find(filter) < 0)
-                continue;
-
-			list.AddString(signature);
-            indices.push_back(i);
-        }
-
-		// Allow long signatures without clipping their final parameters.
-        CClientDC dc(&list);
-        CFont* old = dc.SelectObject(&host->uiFont);
-        int extent = 0;
-
-		for (int i = 0; i < list.GetCount(); i++)
-        {
-            CString signature;
-            list.GetText(i, signature);
-            extent = std::max<int>(extent, dc.GetTextExtent(signature).cx + host->Scale(16));
-        }
-
-		dc.SelectObject(old);
-        list.SetHorizontalExtent(extent);
-    }
-
-	if (list.GetCount() > 0)
+    for (const auto* name : ColorNames)
+        list.AddString(name);
+    if (list.GetCount() > 0)
         list.SetCurSel(std::max<int>(0, (std::min)(previous, list.GetCount() - 1)));
-
-	UpdateHelp();
+    UpdateHelp();
     list.Invalidate(FALSE);
 }
 
-void CJsRichEditCtrl::Impl::Popup::UpdateHelp()
+void CJsRichEditCtrl::Impl::ColorPopup::UpdateHelp()
 {
-    CString message;
-    const int selected = list.GetCurSel();
-
-	if (colors)
-    {
-        message = _T("Click a color swatch (or double-click a row) to choose its color. ")
-            _T("Changes preview immediately. Save uses the configuration hook.\r\nContext: ");
-        message += host->context;
-    }
-    else if (selected >= 0 && static_cast<size_t>(selected) < indices.size())
-    {
-        const auto &entry = host->intrinsics[indices[static_cast<size_t>(selected)]];
-        message = entry.name + _T("(") + entry.parameters + _T(")\r\n") + entry.description;
-    }
-	else
-	{
-		message = _T("No matching functions. Register functions through RegisterIntrinsic().");
-	}
-
-	help.SetWindowText(message);
-
-	if (!colors)
-        primary.EnableWindow(selected >= 0 && (host->edit.GetStyle() & ES_READONLY) == 0);
+    CString message = _T("Click a color swatch (or double-click a row) to choose its color. ")
+        _T("Changes preview immediately. Save uses the configuration hook.\r\nContext: ");
+    message += host->context;
+    help.SetWindowText(message);
 }
 
-void CJsRichEditCtrl::Impl::Popup::InsertFunction()
+// A resource-free function browser and parameter editor. All drafts use
+// dialog-owned PowerProps; the installer document is never touched.
+namespace
 {
-    const int selected = list.GetCurSel();
-    if (selected < 0 || static_cast<size_t>(selected) >= indices.size() || (host->edit.GetStyle() & ES_READONLY))
+    enum class ArgumentType { Expression, String, Integer, Float, Boolean, File, Directory, RGB };
+    struct WizardChoice
+    {
+        CString label, script; // Display label and formatted JavaScript literal.
+    };
+
+    struct WizardArgument : props::IProperty::IEnumProvider
+    {
+        CString name, description, filter;
+        ArgumentType type = ArgumentType::Expression;
+        bool expression = true;
+        CString savedString;
+        int64_t savedInt = 0;
+        float savedFloat = 0;
+        bool savedBool = false;
+        bool hasMin = false, hasMax = false;
+        double minimum = 0, maximum = 0;
+        CString rangeText;
+        std::vector<WizardChoice> choices;
+        size_t savedChoice = 0;
+
+        size_t GetNumValues(const props::IProperty*) const override { return choices.size(); }
+        const TCHAR* GetValue(const props::IProperty*, size_t i, TCHAR* buf = nullptr,
+                              size_t size = 0) const override
+        {
+            if (i >= choices.size())
+                return _T("");
+            if (buf && size)
+            {
+                _tcsncpy_s(buf, size, choices[i].label, _TRUNCATE);
+                return buf;
+            }
+            return choices[i].label;
+        }
+
+        bool InRange(double value) const
+        {
+            return (!hasMin || value >= minimum) && (!hasMax || value <= maximum);
+        }
+    };
+
+    ArgumentType ParseArgumentType(CString type)
+    {
+        type.Trim();
+        type.MakeLower();
+        if (type == _T("string")) return ArgumentType::String;
+        if (type == _T("int")) return ArgumentType::Integer;
+        if (type == _T("float") || type == _T("double")) return ArgumentType::Float;
+        if (type == _T("bool")) return ArgumentType::Boolean;
+        if (type == _T("filename")) return ArgumentType::File;
+        if (type == _T("directory")) return ArgumentType::Directory;
+        if (type == _T("rgb")) return ArgumentType::RGB;
+        return ArgumentType::Expression; // Legacy names and unknown types remain verbatim expressions.
+    }
+
+    CString QuoteScriptString(LPCTSTR value)
+    {
+        // TinyJS recognizes only \\, \\" and \\n in double-quoted strings.
+        // Its single-quoted form also recognizes \\r, \\t and \\a.
+        CString result(_T("'"));
+        for (const TCHAR* ch = value; ch && *ch; ++ch)
+        {
+            switch (*ch)
+            {
+            case _T('\\'): result += _T("\\\\"); break;
+            case _T('\''): result += _T("\\'"); break;
+            case _T('\n'): result += _T("\\n"); break;
+            case _T('\r'): result += _T("\\r"); break;
+            case _T('\t'): result += _T("\\t"); break;
+            case _T('\a'): result += _T("\\a"); break;
+            default: result += *ch; break;
+            }
+        }
+        result += _T("'");
+        return result;
+    }
+
+    CString FormatNumber(float number)
+    {
+        std::basic_ostringstream<TCHAR> out;
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<float>::max_digits10) << number;
+        CString value(out.str().c_str());
+        value.Replace(_T("e+"), _T("e")); // TinyJS does not accept e+ notation.
+        if (value.Find(_T('.')) < 0 && value.Find(_T('e')) < 0)
+            value += _T(".0");
+        return value;
+    }
+
+    template<class T>
+    bool ReadNumber(const CString& text, T& value)
+    {
+        std::basic_istringstream<TCHAR> in(text.GetString());
+        in.imbue(std::locale::classic());
+        if (!(in >> value))
+            return false;
+        in >> std::ws;
+        return in.eof() && std::isfinite(static_cast<double>(value));
+    }
+
+    // Quoted metadata strings use JS-style escapes. Bare strings are also
+    // accepted for simple values, with backslashes left untouched.
+    bool ReadString(CString text, CString& value)
+    {
+        text.Trim();
+        value.Empty();
+        if (text.IsEmpty())
+            return true;
+        const TCHAR q = text[0];
+        if (q != _T('\'') && q != _T('"'))
+        {
+            value = text;
+            return true;
+        }
+        for (int i = 1; i < text.GetLength(); ++i)
+        {
+            TCHAR ch = text[i];
+            if (ch == q)
+                return i == text.GetLength() - 1;
+            if (ch == _T('\\'))
+            {
+                if (++i >= text.GetLength())
+                    return false;
+                ch = text[i];
+                switch (ch)
+                {
+                case _T('n'): ch = _T('\n'); break;
+                case _T('r'): ch = _T('\r'); break;
+                case _T('t'): ch = _T('\t'); break;
+                case _T('a'): ch = _T('\a'); break;
+                case _T('\\'): case _T('\''): case _T('"'): break;
+                default: return false;
+                }
+            }
+            value += ch;
+        }
+        return false;
+    }
+
+    // Read a default into the normal literal storage, and return its
+    // canonical script representation for comparing/mapping enum values.
+    bool ReadDefault(WizardArgument& arg, CString text, CString& script)
+    {
+        text.Trim();
+        switch (arg.type)
+        {
+        case ArgumentType::Expression:
+            if (text.IsEmpty()) return false;
+            script = arg.savedString = text;
+            return true;
+        case ArgumentType::Integer:
+        case ArgumentType::RGB:
+        {
+            long long value = 0;
+            if (!ReadNumber(text, value) || value < (std::numeric_limits<int>::min)() ||
+                value > (std::numeric_limits<int>::max)() || !arg.InRange(static_cast<double>(value)))
+                return false;
+            if (arg.type == ArgumentType::RGB && (value < 0 || value > 0xffffff))
+                return false;
+            arg.savedInt = value;
+            script.Format(_T("%lld"), value);
+            return true;
+        }
+        case ArgumentType::Float:
+            if (!ReadNumber(text, arg.savedFloat) || !arg.InRange(arg.savedFloat))
+                return false;
+            script = FormatNumber(arg.savedFloat);
+            return true;
+        case ArgumentType::Boolean:
+            if (text == _T("true") || text == _T("1")) arg.savedBool = true;
+            else if (text == _T("false") || text == _T("0")) arg.savedBool = false;
+            else return false;
+            script = arg.savedBool ? _T("true") : _T("false");
+            return true;
+        default:
+            if (text.IsEmpty() || !ReadString(text, arg.savedString)) return false;
+            script = QuoteScriptString(arg.savedString);
+            return true;
+        }
+    }
+
+    // Find the next delimiter outside quotes and balanced expression
+    // brackets. Used for defaults (which can themselves be JS calls,
+    // arrays or objects) and enum value lists.
+    bool ScanValue(const CString& text, int& pos, TCHAR delimiter)
+    {
+        TCHAR quote = 0;
+        std::vector<TCHAR> closing;
+        for (; pos < text.GetLength(); ++pos)
+        {
+            const TCHAR ch = text[pos];
+            if (quote)
+            {
+                if (ch == _T('\\')) { if (++pos >= text.GetLength()) return false; }
+                else if (ch == quote) quote = 0;
+                continue;
+            }
+            if (ch == delimiter && closing.empty())
+                return true;
+            if (ch == _T('\'') || ch == _T('"')) quote = ch;
+            else if (ch == _T('(')) closing.push_back(_T(')'));
+            else if (ch == _T('[')) closing.push_back(_T(']'));
+            else if (ch == _T('{')) closing.push_back(_T('}'));
+            else if (ch == _T(')') || ch == _T(']') || ch == _T('}'))
+            {
+                if (closing.empty() || closing.back() != ch) return false;
+                closing.pop_back();
+            }
+        }
+        return !quote && closing.empty();
+    }
+
+    bool ReadModifier(WizardArgument& arg, CString modifier)
+    {
+        modifier.Trim();
+        if (modifier.IsEmpty()) return false;
+        if (arg.type == ArgumentType::File)
+        {
+            // Standard MFC description|pattern|...|| filter.
+            if (modifier.Right(2) != _T("||")) return false;
+            int fields = 0, start = 0;
+            for (int i = 0; i < modifier.GetLength() - 1; ++i)
+                if (modifier[i] == _T('|'))
+                {
+                    if (i == start) return false;
+                    ++fields;
+                    start = i + 1;
+                }
+            if (!fields || fields % 2 || start != modifier.GetLength() - 1) return false;
+            arg.filter = modifier;
+            return true;
+        }
+        const int dots = modifier.Find(_T(".."));
+        if ((arg.type == ArgumentType::Integer || arg.type == ArgumentType::Float) &&
+            dots >= 0 && modifier.Find(_T('=')) < 0 && modifier.Find(_T('|')) < 0)
+        {
+            CString lo = modifier.Left(dots), hi = modifier.Mid(dots + 2);
+            lo.Trim(); hi.Trim();
+            arg.hasMin = !lo.IsEmpty(); arg.hasMax = !hi.IsEmpty();
+            auto bound = [&](const CString& str, double& number)
+            {
+                if (arg.type == ArgumentType::Integer)
+                {
+                    int n = 0;
+                    if (!ReadNumber(str, n)) return false;
+                    number = n;
+                }
+                else
+                {
+                    float n = 0;
+                    if (!ReadNumber(str, n)) return false;
+                    number = n; // Compare with the precision of the float editor.
+                }
+                return true;
+            };
+            if ((!arg.hasMin && !arg.hasMax) ||
+                (arg.hasMin && !bound(lo, arg.minimum)) ||
+                (arg.hasMax && !bound(hi, arg.maximum)) ||
+                (arg.hasMin && arg.hasMax && arg.minimum > arg.maximum))
+                return false;
+            arg.rangeText = modifier;
+            return true;
+        }
+        if (arg.type != ArgumentType::String && arg.type != ArgumentType::Integer &&
+            arg.type != ArgumentType::Float && arg.type != ArgumentType::Boolean)
+            return false;
+        // Label=value | Label=value. Labels are independent of script values.
+        for (int pos = 0; pos < modifier.GetLength(); )
+        {
+            const int start = pos;
+            if (!ScanValue(modifier, pos, _T('|'))) return false;
+            CString part = modifier.Mid(start, pos - start);
+            const int eq = part.Find(_T('='));
+            if (eq < 0) return false;
+            WizardChoice choice;
+            choice.label = part.Left(eq);
+            choice.label.Trim();
+            if (choice.label.IsEmpty()) return false;
+            for (const auto& existing : arg.choices)
+                if (existing.label.CompareNoCase(choice.label) == 0) return false;
+            WizardArgument temp;
+            temp.type = arg.type;
+            if (!ReadDefault(temp, part.Mid(eq + 1), choice.script)) return false;
+            arg.choices.push_back(choice);
+            if (pos == modifier.GetLength()) break;
+            if (++pos == modifier.GetLength()) return false;
+        }
+        return !arg.choices.empty();
+    }
+
+    // name[:type[modifier]][(description)][=default], ...
+    // Modifiers: enum label=value|..., numeric min..max (either end
+    // may be empty), or an MFC filename filter. Description text has
+    // balanced parentheses; quotes/apostrophes in it are ordinary text.
+    bool ParseArguments(const CString& signature, std::vector<WizardArgument>& result)
+    {
+        std::vector<WizardArgument> args;
+        const int length = signature.GetLength();
+        int pos = 0;
+        auto whitespace = [&]()
+        {
+            while (pos < length && _istspace(signature[pos])) ++pos;
+        };
+        auto until = [&](LPCTSTR delimiters)
+        {
+            const int start = pos;
+            while (pos < length && !_tcschr(delimiters, signature[pos])) ++pos;
+            CString value = signature.Mid(start, pos - start);
+            value.Trim();
+            return value;
+        };
+        while (pos < length)
+        {
+            whitespace();
+            if (pos == length) break;
+            if (signature[pos] == _T(',')) { ++pos; continue; } // Legacy empty entry.
+            WizardArgument arg;
+            arg.name = until(_T(":([=,)]"));
+            if (arg.name.IsEmpty()) return false;
+            if (pos < length && signature[pos] == _T(':'))
+            {
+                ++pos;
+                arg.type = ParseArgumentType(until(_T("([=,)]")));
+            }
+            arg.expression = arg.type == ArgumentType::Expression;
+            if (pos < length && signature[pos] == _T('['))
+            {
+                int start = ++pos;
+                if (!ScanValue(signature, pos, _T(']')) || pos == length ||
+                    !ReadModifier(arg, signature.Mid(start, pos - start))) return false;
+                ++pos;
+                whitespace();
+            }
+            if (pos < length && signature[pos] == _T('('))
+            {
+                const int start = ++pos;
+                int depth = 1;
+                for (; pos < length && depth; ++pos)
+                {
+                    if (signature[pos] == _T('(')) ++depth;
+                    else if (signature[pos] == _T(')')) --depth;
+                }
+                if (depth) return false;
+                arg.description = signature.Mid(start, pos - start - 1);
+                arg.description.Trim();
+                whitespace();
+            }
+            if (pos < length && signature[pos] == _T('='))
+            {
+                int start = ++pos;
+                if (!ScanValue(signature, pos, _T(','))) return false;
+                CString script;
+                if (!ReadDefault(arg, signature.Mid(start, pos - start), script)) return false;
+                if (!arg.choices.empty())
+                {
+                    size_t i = 0;
+                    for (; i < arg.choices.size(); ++i)
+                        if (arg.choices[i].script == script) break;
+                    if (i == arg.choices.size()) return false;
+                    arg.savedChoice = i;
+                }
+            }
+            else if (!arg.InRange(0))
+            {
+                const double initial = arg.hasMin && arg.minimum > 0 ? arg.minimum : arg.maximum;
+                if (arg.type == ArgumentType::Integer) arg.savedInt = static_cast<int64_t>(initial);
+                else if (arg.type == ArgumentType::Float) arg.savedFloat = static_cast<float>(initial);
+            }
+            if (pos < length && signature[pos++] != _T(',')) return false;
+            args.push_back(std::move(arg));
+        }
+        result.swap(args);
+        return true;
+    }
+
+    class WizardPropertyGrid : public CPropertyGrid
+    {
+    public:
+        std::function<void()> changed;
+        std::function<void()> selectionChanged;
+
+        void DetachForDestroy()
+        {
+            // WM_DESTROY is not a safe time to rebuild rows or reposition
+            // their tooltip windows. The grid owns and destroys the rows.
+            changed = nullptr;
+            selectionChanged = nullptr;
+            m_Props = nullptr;
+        }
+
+        void EnableParameterDescriptions()
+        {
+            const int rows = 5; // One heading plus several wrapped lines of help.
+            const int height = GetRowHeight();
+            m_nDescrHeight = height > 0 ? rows * height + height / 2 : -1;
+            SetDescriptionRows(rows);
+            EnableDescriptionArea(TRUE);
+        }
+
+
+        void OnChangeSelection(CWTFPropertyGridProperty*, CWTFPropertyGridProperty*) override
+        {
+            if (selectionChanged) selectionChanged();
+        }
+
+        void OnClickButton(CPoint point) override
+        {
+            CPropertyGrid::OnClickButton(point);
+            // The file/folder browser replaces the variant without notifying
+            // the grid, so explicitly synchronize the selected row.
+            if (auto* item = GetCurSel())
+            {
+                auto* p = m_Props ? m_Props->GetPropertyById(
+                    static_cast<props::FOURCHARCODE>(item->GetData())) : nullptr;
+                if (p && (p->GetAspect() == props::IProperty::PA_FILENAME ||
+                          p->GetAspect() == props::IProperty::PA_DIRECTORY))
+                    OnPropertyChanged(item);
+            }
+        }
+
+        void OnPropertyChanged(CWTFPropertyGridProperty* item) override
+        {
+            // CPropertyGrid::OnPropertyChanged assumes the active installer document
+            // and view exist. Update the dialog-owned PowerProps instead.
+            if (!m_Props || !item)
+                return;
+            auto* p = m_Props->GetPropertyById(static_cast<props::FOURCHARCODE>(item->GetData()));
+            if (!p)
+                return;
+            const COleVariant value = item->GetValue();
+            using P = props::IProperty;
+            switch (p->GetType())
+            {
+            case P::PT_STRING:
+                if (value.vt == VT_BSTR)
+                {
+                    const CString text(value.bstrVal);
+                    // PowerProps' SetString short-circuits case-only changes.
+                    if (text.Compare(p->AsString()) != 0 && text.CompareNoCase(p->AsString()) == 0)
+                        p->SetInt(0); // Force a type change before restoring the exact spelling.
+                    p->SetString(text);
+                }
+                break;
+            case P::PT_INT:
+                if (p->GetAspect() == P::PA_COLOR_RGB)
+                    p->SetInt(static_cast<CWTFPropertyGridColorProperty*>(item)->GetColor());
+                else if (value.vt == VT_I4)
+                    p->SetInt(value.lVal);
+                else if (value.vt == VT_I8)
+                    p->SetInt(value.llVal);
+                break;
+            case P::PT_FLOAT:
+                if (value.vt == VT_R4)
+                    p->SetFloat(value.fltVal);
+                else if (value.vt == VT_R8)
+                    p->SetFloat(static_cast<float>(value.dblVal));
+                break;
+            case P::PT_ENUM:
+                if (value.vt == VT_BSTR)
+                    p->SetEnumValByString(value.bstrVal);
+                break;
+            case P::PT_BOOLEAN:
+                if (value.vt == VT_BSTR)
+                    p->SetBool(CString(value.bstrVal).CompareNoCase(_T("True")) == 0);
+                break;
+            default: break;
+            }
+            if (changed)
+                changed();
+        }
+    };
+
+    class FunctionWizard : public CDialog
+    {
+        using Intrinsic = CJsRichEditCtrl::IntrinsicFunction;
+        enum : UINT { SearchID = 300, ListID, GridID, ExpressionID, PreviewID };
+        static constexpr size_t NoFunction = static_cast<size_t>(-1);
+
+        // Each function keeps its own temporary property set while this wizard
+        // is open, so searching/switching never discards entered values.
+        struct Draft
+        {
+            std::vector<WizardArgument> arguments;
+            props::IPropertySet* properties = nullptr;
+
+            ~Draft()
+            {
+                if (properties)
+                    properties->Release();
+            }
+        };
+
+        CJsRichEditCtrl& editor;
+        std::vector<Intrinsic> functions; // Snapshot, refreshed when the registry changes.
+        std::vector<std::unique_ptr<Draft>> drafts;
+        Draft* active = nullptr;
+        size_t activeIndex = NoFunction;
+        CFont* font;
+        CFont headingFont, previewFont;
+        bool editable = false;
+        WizardPropertyGrid grid;
+        CEdit search, preview;
+        CListBox list;
+        CStatic signature, description, previewLabel, hint;
+        CButton expressionButton, insert, cancel;
+        CString call;
+        bool valid = false;
+        bool controlsReady = false;
+
+        bool CanInsert() const
+        {
+            const auto& edit = editor.GetEdit();
+            return editor.GetSafeHwnd() && edit.GetSafeHwnd() &&
+                editor.IsWindowVisible() && edit.IsWindowVisible() &&
+                editor.IsWindowEnabled() && edit.IsWindowEnabled() &&
+                !(edit.GetStyle() & ES_READONLY);
+        }
+
+        void FocusEditor()
+        {
+            auto& edit = editor.GetEdit();
+            if (editor.GetSafeHwnd() && edit.GetSafeHwnd() &&
+                editor.IsWindowVisible() && edit.IsWindowVisible() &&
+                editor.IsWindowEnabled() && edit.IsWindowEnabled())
+            {
+                // A floating owned tool window and the editor can be in
+                // different top-level windows. Activate the editor's frame.
+                if (HWND frame = ::GetAncestor(edit.GetSafeHwnd(), GA_ROOT))
+                    ::SetActiveWindow(frame);
+                edit.SetFocus();
+            }
+        }
+
+        // Use dialog units for measurements, but lay out the controls from the
+        // actual client rectangle so the wizard can be resized.
+        CRect Bounds(int x, int y, int w, int h)
+        {
+            CRect r(x, y, x + w, y + h);
+            MapDialogRect(&r);
+            return r;
+        }
+
+        void Layout()
+        {
+            if (!controlsReady)
+                return;
+            CRect client;
+            GetClientRect(&client);
+            const int gx = Bounds(0, 0, 7, 0).Width();
+            const int gy = Bounds(0, 0, 0, 7).Height();
+            const int splitMin = Bounds(0, 0, 102, 0).Width();
+            const int splitMax = Bounds(0, 0, 166, 0).Width();
+            const int leftWidth = (std::max)(splitMin, (std::min)(splitMax, client.Width() / 3));
+            const int right = gx * 2 + leftWidth;
+            const int rightWidth = (std::max<int>)(0, client.right - right - gx);
+            const int buttonWidth = Bounds(0, 0, 54, 0).Width();
+            const int buttonHeight = Bounds(0, 0, 0, 16).Height();
+            const int footerTop = client.bottom - gy - buttonHeight;
+            const int headingHeight = Bounds(0, 0, 0, 16).Height();
+            const int descriptionHeight = Bounds(0, 0, 0, 31).Height();
+            const int previewHeight = Bounds(0, 0, 0, 40).Height();
+            const int labelHeight = Bounds(0, 0, 0, 11).Height();
+            const int previewTop = footerTop - gy - previewHeight;
+            const int labelTop = previewTop - labelHeight - gy / 2;
+            const int expressionTop = labelTop - buttonHeight - gy;
+            const int descriptionTop = gy + headingHeight;
+            const int gridTop = descriptionTop + descriptionHeight + gy / 2;
+            const int modeWidth = Bounds(0, 0, 83, 0).Width();
+
+            // Move the controls without painting each intermediate layout.
+            // Windows otherwise copies pixels from their old positions during
+            // live sizing, which can leave stale text or exposed control edges.
+            struct Placement { CWnd* window; int x, y, width, height; };
+            const Placement placements[] =
+            {
+                { &search, gx, gy, leftWidth, buttonHeight },
+                { &list, gx, gy * 2 + buttonHeight, leftWidth,
+                    (std::max)(0, footerTop - gy * 3 - buttonHeight) },
+                { &signature, right, gy, rightWidth, headingHeight },
+                { &description, right, descriptionTop, rightWidth, descriptionHeight },
+                { &grid, right, gridTop, rightWidth, (std::max)(0, expressionTop - gy - gridTop) },
+                { &expressionButton, right, expressionTop, modeWidth, buttonHeight },
+                { &hint, right + modeWidth + gx, expressionTop,
+                    (std::max)(0, rightWidth - modeWidth - gx), buttonHeight },
+                { &previewLabel, right, labelTop, rightWidth, labelHeight },
+                { &preview, right, previewTop, rightWidth, previewHeight },
+                { &cancel, client.right - gx - buttonWidth, footerTop, buttonWidth, buttonHeight },
+                { &insert, client.right - gx * 2 - buttonWidth * 2, footerTop, buttonWidth, buttonHeight }
+            };
+
+            const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
+            HDWP batch = ::BeginDeferWindowPos(static_cast<int>(_countof(placements)));
+            for (const auto& p : placements)
+            {
+                if (!batch) break;
+                batch = ::DeferWindowPos(batch, p.window->GetSafeHwnd(), nullptr,
+                    p.x, p.y, p.width, p.height, flags);
+            }
+            if (!batch || !::EndDeferWindowPos(batch))
+                for (const auto& p : placements)
+                    p.window->SetWindowPos(nullptr, p.x, p.y, p.width, p.height, flags);
+
+            // The preview is a multiline standard EDIT. Its text formatting
+            // rectangle must track the new client width to rewrap correctly.
+            CRect textRect;
+            preview.GetClientRect(&textRect);
+            textRect.DeflateRect(Bounds(0, 0, 2, 1).Width(), Bounds(0, 0, 2, 1).Height());
+            if (!textRect.IsRectEmpty())
+                preview.SendMessage(EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&textRect));
+
+            // Clear exposed regions and invalidate both the preview's text
+            // and its border. Let the normal paint loop draw the final layout.
+            RedrawWindow(nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+
+        props::IProperty* Property(size_t index) const
+        {
+            return active->properties->GetPropertyById(static_cast<props::FOURCHARCODE>(index + 1));
+        }
+
+        static void SetLiteral(props::IProperty* p, const WizardArgument& arg)
+        {
+            using P = props::IProperty;
+            p->SetAspect(P::PA_GENERIC);
+            if (!arg.choices.empty())
+            {
+                p->SetEnumProvider(&arg);
+                p->SetEnumVal(arg.savedChoice);
+                return;
+            }
+            switch (arg.type)
+            {
+            case ArgumentType::String:
+            case ArgumentType::File:
+            case ArgumentType::Directory:
+                p->SetString(arg.savedString);
+                if (arg.type == ArgumentType::File) p->SetAspect(P::PA_FILENAME);
+                if (arg.type == ArgumentType::Directory) p->SetAspect(P::PA_DIRECTORY);
+                break;
+            case ArgumentType::Integer: p->SetInt(arg.savedInt); break;
+            case ArgumentType::Float: p->SetFloat(arg.savedFloat); break;
+            case ArgumentType::Boolean:
+                p->SetBool(arg.savedBool);
+                p->SetAspect(P::PA_BOOL_TRUEFALSE);
+                break;
+            case ArgumentType::RGB:
+                p->SetInt(arg.savedInt);
+                p->SetAspect(P::PA_COLOR_RGB);
+                break;
+            default: p->SetString(arg.savedString); break;
+            }
+        }
+
+        CString FormatArgument(size_t index, bool& ready) const
+        {
+            auto* p = Property(index);
+            auto& arg = active->arguments[index];
+            CString value;
+            if (arg.expression)
+            {
+                value = p->AsString();
+                value.Trim();
+                if (value.IsEmpty())
+                {
+                    ready = false;
+                    return _T("<") + arg.name + _T(">");
+                }
+                return value;
+            }
+            if (!arg.choices.empty())
+            {
+                const size_t i = static_cast<size_t>(p->AsInt());
+                if (i < arg.choices.size())
+                    return arg.choices[i].script;
+                ready = false;
+                return _T("<invalid choice>");
+            }
+            switch (arg.type)
+            {
+            case ArgumentType::Integer:
+            case ArgumentType::RGB:
+                if (!arg.InRange(static_cast<double>(p->AsInt())))
+                {
+                    ready = false;
+                    return _T("<out of range>");
+                }
+                value.Format(_T("%lld"), static_cast<long long>(p->AsInt()));
+                return value;
+            case ArgumentType::Float:
+            {
+                const float number = p->AsFloat();
+                if (!std::isfinite(number))
+                {
+                    ready = false;
+                    return _T("<invalid number>");
+                }
+                if (!arg.InRange(number))
+                {
+                    ready = false;
+                    return _T("<out of range>");
+                }
+                return FormatNumber(number);
+            }
+            case ArgumentType::Boolean: return p->AsBool() ? _T("true") : _T("false");
+            default: return QuoteScriptString(p->AsString());
+            }
+        }
+
+        void UpdateModeButton()
+        {
+            if (!controlsReady)
+                return;
+            const auto* row = grid.GetCurSel();
+            const size_t id = row ? static_cast<size_t>(row->GetData()) : 0;
+            const bool selectable = active && id && id <= active->arguments.size() &&
+                active->arguments[id - 1].type != ArgumentType::Expression;
+            expressionButton.EnableWindow(selectable);
+            expressionButton.SetWindowText(selectable && active->arguments[id - 1].expression
+                ? _T("Use literal") : _T("Use expression"));
+        }
+
+        void UpdatePreview()
+        {
+            if (!controlsReady)
+                return;
+            editable = CanInsert();
+            valid = active != nullptr;
+            call.Empty();
+            if (active)
+            {
+                call = functions[activeIndex].name + _T("(");
+                for (size_t i = 0; i < active->arguments.size(); ++i)
+                {
+                    if (i) call += _T(", ");
+                    call += FormatArgument(i, valid);
+                }
+                call += _T(")"); // No semicolon: can be used in an expression.
+            }
+            preview.SetWindowText(call);
+            insert.EnableWindow(editable && active != nullptr);
+            UpdateModeButton();
+
+            if (!active)
+                hint.SetWindowText(_T(""));
+            else if (!editable)
+                hint.SetWindowText(_T("Script is read-only."));
+            else if (active->arguments.empty())
+                hint.SetWindowText(_T("No parameters."));
+            else if (!valid)
+                hint.SetWindowText(_T("Complete expressions and correct invalid values."));
+            else
+                hint.SetWindowText(_T("Use an expression for a variable or computed value."));
+        }
+
+        // CPropertyGrid uses a plain callback during SetActiveProperties;
+        // it copies the returned filter into each file row synchronously.
+        static const std::vector<WizardArgument>*& FilterArguments()
+        {
+            static thread_local const std::vector<WizardArgument>* args = nullptr;
+            return args;
+        }
+
+        static LPCTSTR BrowseFilter(props::FOURCHARCODE id)
+        {
+            const auto* args = FilterArguments();
+            if (args && id > 0 && static_cast<size_t>(id) <= args->size())
+            {
+                const auto& filter = (*args)[static_cast<size_t>(id) - 1].filter;
+                if (!filter.IsEmpty()) return filter;
+            }
+            return _T("All files (*.*)|*.*||");
+        }
+
+        void BindGrid()
+        {
+            grid.SetActiveProperties(nullptr);
+            if (!active)
+                return;
+            struct FilterScope
+            {
+                const std::vector<WizardArgument>*& slot;
+                const std::vector<WizardArgument>* previous;
+                FilterScope(const std::vector<WizardArgument>*& s, const std::vector<WizardArgument>* a)
+                    : slot(s), previous(s) { slot = a; }
+                ~FilterScope() { slot = previous; }
+            } filters(FilterArguments(), &active->arguments);
+            grid.SetActiveProperties(active->properties, nullptr, BrowseFilter);
+            for (size_t i = 0; i < active->arguments.size(); ++i)
+                if (auto* row = grid.FindItemByData(i + 1))
+                {
+                    const auto& arg = active->arguments[i];
+                    // Keep the semantic description regardless of the input mode.
+                    // The mode button already identifies whether a value is literal.
+                    CString help = arg.description;
+                    if (!arg.expression && !arg.rangeText.IsEmpty())
+                    {
+                        if (!help.IsEmpty()) help += _T("\r\n");
+                        help += _T("Allowed range: ") + arg.rangeText + _T(" (inclusive).");
+                    }
+                    if (!help.IsEmpty())
+                        row->SetDescription(help);
+                    else if (arg.expression)
+                        row->SetDescription(_T("JavaScript expression (inserted without quotes)."));
+                }
+        }
+
+        size_t SelectedFunction() const
+        {
+            const int row = list.GetCurSel();
+            if (row == LB_ERR)
+                return NoFunction;
+            const size_t index = static_cast<size_t>(list.GetItemData(row));
+            return index < functions.size() ? index : NoFunction;
+        }
+
+        int RowForFunction(size_t index) const
+        {
+            for (int i = 0; i < list.GetCount(); ++i)
+                if (static_cast<size_t>(list.GetItemData(i)) == index)
+                    return i;
+            return LB_ERR;
+        }
+
+        bool SelectFunction(size_t index)
+        {
+            if (index == activeIndex && active)
+                return true;
+            if (active && !grid.EndEditItem(TRUE))
+                return false;
+
+            if (index < functions.size() && !drafts[index])
+            {
+                auto draft = std::make_unique<Draft>();
+                if (!ParseArguments(functions[index].parameters, draft->arguments))
+                    return false;
+                draft->properties = props::IPropertySet::CreatePropertySet();
+                if (!draft->properties)
+                    return false;
+                for (size_t i = 0; i < draft->arguments.size(); ++i)
+                {
+                    auto* p = draft->properties->CreateProperty(
+                        draft->arguments[i].name, static_cast<props::FOURCHARCODE>(i + 1));
+                    if (!p)
+                        return false;
+                    SetLiteral(p, draft->arguments[i]);
+                }
+                drafts[index] = std::move(draft);
+            }
+
+            // Remove old grid items before repointing the current draft.
+            grid.SetActiveProperties(nullptr);
+            activeIndex = index < functions.size() ? index : NoFunction;
+            active = activeIndex == NoFunction ? nullptr : drafts[activeIndex].get();
+            if (active)
+            {
+                signature.SetWindowText(functions[activeIndex].name);
+                description.SetWindowText(functions[activeIndex].description);
+                BindGrid();
+                if (grid.GetPropertyCount() > 0)
+                    grid.SetCurSel(grid.GetProperty(0));
+                grid.Invalidate(FALSE);
+            }
+            else
+            {
+                signature.SetWindowText(_T("No matching functions"));
+                description.SetWindowText(_T(""));
+            }
+            UpdatePreview();
+            return true;
+        }
+
+        void PopulateList()
+        {
+            if (!controlsReady)
+                return;
+            if (active && !grid.EndEditItem(TRUE))
+                return;
+
+            const size_t previous = activeIndex;
+            CString filter;
+            search.GetWindowText(filter);
+            filter.Trim();
+            filter.MakeLower();
+
+            list.SetRedraw(FALSE);
+            list.ResetContent();
+            for (size_t i = 0; i < functions.size(); ++i)
+            {
+                const auto& entry = functions[i];
+                CString searchable = entry.name + _T(" ") + entry.parameters + _T(" ") + entry.description;
+                searchable.MakeLower();
+                if (!filter.IsEmpty() && searchable.Find(filter) < 0)
+                    continue;
+
+                const int row = list.AddString(entry.name);
+                if (row != LB_ERR && row != LB_ERRSPACE &&
+                    list.SetItemData(row, static_cast<DWORD_PTR>(i)) == LB_ERR)
+                    list.DeleteString(row);
+            }
+            // Horizontal scrolling remains available for qualified function names.
+            CClientDC dc(&list);
+            CFont* previousFont = dc.SelectObject(font);
+            int extent = 0;
+            for (int i = 0; i < list.GetCount(); ++i)
+            {
+                CString name;
+                list.GetText(i, name);
+                extent = (std::max<int>)(extent, dc.GetTextExtent(name).cx + Bounds(0, 0, 8, 0).Width());
+            }
+            if (previousFont)
+                dc.SelectObject(previousFont);
+            list.SetHorizontalExtent(extent);
+            list.SetRedraw(TRUE);
+            list.Invalidate(FALSE);
+
+            int row = RowForFunction(previous);
+            if (row == LB_ERR && list.GetCount() > 0)
+                row = 0;
+            list.SetCurSel(row);
+            if (!SelectFunction(SelectedFunction()))
+            {
+                list.SetCurSel(RowForFunction(activeIndex));
+                // If the previous draft is filtered out, leave nothing insertable.
+                if (list.GetCurSel() == LB_ERR)
+                    SelectFunction(NoFunction);
+                AfxMessageBox(_T("Unable to prepare the selected function. Check its parameter metadata."), MB_ICONEXCLAMATION);
+            }
+        }
+
+        void ToggleExpression()
+        {
+            if (!active || !grid.EndEditItem(TRUE))
+                return;
+            const auto* item = grid.GetCurSel();
+            if (!item)
+                return;
+            const size_t id = static_cast<size_t>(item->GetData());
+            if (!id || id > active->arguments.size())
+                return;
+            auto& arg = active->arguments[id - 1];
+            if (arg.type == ArgumentType::Expression)
+                return; // Untyped parameters are always expressions.
+            auto* p = Property(id - 1);
+            if (!arg.expression)
+            {
+                bool ready = true;
+                const CString literal = FormatArgument(id - 1, ready);
+                if (!arg.choices.empty())
+                    arg.savedChoice = static_cast<size_t>(p->AsInt());
+                else switch (arg.type)
+                {
+                case ArgumentType::Integer:
+                case ArgumentType::RGB: arg.savedInt = p->AsInt(); break;
+                case ArgumentType::Float: arg.savedFloat = p->AsFloat(); break;
+                case ArgumentType::Boolean: arg.savedBool = p->AsBool(); break;
+                default: arg.savedString = p->AsString(); break;
+                }
+                p->SetString(ready ? literal.GetString() : _T(""));
+                p->SetAspect(props::IProperty::PA_GENERIC);
+                arg.expression = true;
+            }
+            else
+            {
+                arg.expression = false;
+                SetLiteral(p, arg); // Restore the most recent literal value.
+            }
+
+            BindGrid();
+            if (auto* row = grid.FindItemByData(id))
+            {
+                grid.SetCurSel(row);
+                grid.EnsureVisible(row);
+            }
+            grid.SetFocus();
+            UpdatePreview();
+        }
+
+    public:
+        FunctionWizard(CJsRichEditCtrl& target, const std::vector<Intrinsic>& entries, CFont* uiFont)
+            : editor(target), functions(entries), drafts(entries.size()), font(uiFont)
+        {
+        }
+
+        bool Open(CWnd* parent)
+        {
+            if (!GetSafeHwnd())
+            {
+                // Modeless template: no modal loop, no owner disabling.
+                // All controls are created in OnInitDialog.
+                struct alignas(DWORD) Template
+                {
+                    DLGTEMPLATE dialog;
+                    WORD menu, windowClass, title;
+                } resource = {};
+                resource.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
+                    WS_CLIPCHILDREN | DS_CENTER;
+                resource.dialog.dwExtendedStyle = WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT;
+                resource.dialog.cx = 505;
+                resource.dialog.cy = 320;
+                if (!CreateIndirect(&resource.dialog, parent) || !controlsReady)
+                    return false;
+            }
+
+            RefreshEditorState();
+            ShowWindow(SW_SHOW);
+            SetActiveWindow();
+            search.SetFocus();
+            return true;
+        }
+
+        void Hide(bool returnFocus)
+        {
+            if (!GetSafeHwnd())
+                return;
+            if (controlsReady)
+                grid.EndEditItem(TRUE); // Preserve the most recent grid edits/drafts.
+            ShowWindow(SW_HIDE);
+            if (returnFocus)
+                FocusEditor();
+        }
+
+        void RefreshEditorState()
+        {
+            if (controlsReady && editable != CanInsert())
+                UpdatePreview();
+        }
+
+        void RefreshRegistry(const std::vector<Intrinsic>& entries)
+        {
+            // Registry changes are uncommon (normally registered at startup).
+            // Retain the selected function and drafts with unchanged metadata.
+            CString selected;
+            if (activeIndex < functions.size())
+                selected = functions[activeIndex].name;
+            if (controlsReady)
+            {
+                if (!grid.EndEditItem(TRUE))
+                    grid.EndEditItem(FALSE);
+                grid.SetActiveProperties(nullptr);
+            }
+            active = nullptr;
+            activeIndex = NoFunction;
+            std::vector<std::unique_ptr<Draft>> updated(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i)
+            {
+                if (entries[i].name == selected)
+                    activeIndex = i;
+                for (size_t j = 0; j < functions.size(); ++j)
+                {
+                    if (entries[i].name == functions[j].name &&
+                        entries[i].parameters == functions[j].parameters)
+                    {
+                        updated[i] = std::move(drafts[j]);
+                        break;
+                    }
+                }
+            }
+            functions = entries;
+            drafts.swap(updated);
+            if (controlsReady)
+                PopulateList();
+        }
+
+    protected:
+        BOOL OnInitDialog() override
+        {
+            CDialog::OnInitDialog();
+            SetWindowText(_T("Insert Script Function"));
+            const DWORD child = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
+            const DWORD tab = child | WS_TABSTOP;
+            const CRect initial(0, 0, 1, 1);
+            // CPropertyGrid creates its own child scrollbar; do not add
+            // WS_VSCROLL, which reserves an unpainted non-client strip.
+            if (!search.Create(tab | WS_BORDER | ES_AUTOHSCROLL, initial, this, SearchID) ||
+                !list.Create(tab | WS_BORDER | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY |
+                    LBS_NOINTEGRALHEIGHT | LBS_SORT, initial, this, ListID) ||
+                !signature.Create(_T(""), child | SS_LEFT | SS_NOPREFIX, initial, this) ||
+                !description.Create(_T(""), child | SS_LEFT | SS_NOPREFIX, initial, this) ||
+                !grid.Create(tab | WS_BORDER, Bounds(170, 55, 325, 160), this, GridID) ||
+                !expressionButton.Create(_T("Use expression"), tab | BS_PUSHBUTTON, initial, this, ExpressionID) ||
+                !hint.Create(_T(""), child | SS_LEFT | SS_NOPREFIX, initial, this) ||
+                !previewLabel.Create(_T("Preview"), child, initial, this) ||
+                !preview.Create(tab | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL |
+                    WS_VSCROLL | ES_READONLY, initial, this, PreviewID) ||
+                !insert.Create(_T("Insert"), tab | BS_DEFPUSHBUTTON, initial, this, IDOK) ||
+                !cancel.Create(_T("Close"), tab | BS_PUSHBUTTON, initial, this, IDCANCEL))
+            {
+                // Open() checks controlsReady and destroys a partial modeless window.
+                return FALSE;
+            }
+
+            for (CWnd* control : { static_cast<CWnd*>(&search), static_cast<CWnd*>(&list),
+                static_cast<CWnd*>(&signature), static_cast<CWnd*>(&description),
+                static_cast<CWnd*>(&grid), static_cast<CWnd*>(&expressionButton), static_cast<CWnd*>(&hint),
+                static_cast<CWnd*>(&previewLabel), static_cast<CWnd*>(&preview),
+                static_cast<CWnd*>(&insert), static_cast<CWnd*>(&cancel) })
+                control->SetFont(font);
+
+            LOGFONT lf = {};
+            if (font && font->GetLogFont(&lf))
+            {
+                LOGFONT code = lf;
+                _tcscpy_s(code.lfFaceName, _countof(code.lfFaceName), _T("Consolas"));
+                code.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+                if (previewFont.CreateFontIndirect(&code))
+                    preview.SetFont(&previewFont);
+                lf.lfWeight = FW_BOLD;
+                lf.lfHeight = MulDiv(lf.lfHeight, 5, 4);
+                if (headingFont.CreateFontIndirect(&lf))
+                    signature.SetFont(&headingFont);
+            }
+            ::SendMessageW(search.GetSafeHwnd(), EM_SETCUEBANNER, TRUE,
+                reinterpret_cast<LPARAM>(L"Find function..."));
+
+            grid.EnableHeaderCtrl(TRUE, _T("Parameter"), _T("Value"));
+            grid.SetVSDotNetLook();
+            grid.EnableParameterDescriptions();
+            grid.changed = [this]() { UpdatePreview(); };
+            grid.selectionChanged = [this]() { UpdateModeButton(); };
+
+            controlsReady = true;
+            Layout();
+            PopulateList();
+            SetDefID(IDOK);
+            search.SetFocus();
+            return FALSE;
+        }
+
+        void OnOK() override
+        {
+            if (!CanInsert() || !active || !grid.EndEditItem(TRUE))
+            {
+                RefreshEditorState();
+                return;
+            }
+            UpdatePreview();
+            if (!valid)
+            {
+                AfxMessageBox(_T("Enter a value for each expression and correct any invalid or out-of-range values."), MB_ICONEXCLAMATION);
+                return;
+            }
+
+            // Never cache the selection: the editor can be edited, or its
+            // active script can change, while this window remains open.
+            if (!CanInsert())
+                return;
+            auto& edit = editor.GetEdit();
+            const CStringW insertion(call);
+            edit.SendMessage(EM_STOPGROUPTYPING);
+            ::SendMessageW(edit.GetSafeHwnd(), EM_REPLACESEL, TRUE,
+                reinterpret_cast<LPARAM>(insertion.GetString()));
+            edit.SendMessage(EM_STOPGROUPTYPING);
+            FocusEditor(); // Keep this wizard open for the next insertion.
+        }
+
+        void OnCancel() override
+        {
+            Hide(true);
+        }
+
+        void FocusArguments()
+        {
+            if (!active)
+                return;
+            if (grid.GetPropertyCount() > 0)
+                grid.SetFocus();
+            else if (editable)
+                insert.SetFocus();
+        }
+
+        BOOL PreTranslateMessage(MSG* message) override
+        {
+            // Enter while filtering/navigating chooses the function, not Insert.
+            if (message->message == WM_KEYDOWN && message->wParam == VK_RETURN &&
+                (message->hwnd == search.GetSafeHwnd() || message->hwnd == list.GetSafeHwnd()))
+            {
+                FocusArguments();
+                return TRUE;
+            }
+            return CDialog::PreTranslateMessage(message);
+        }
+
+        LRESULT WindowProc(UINT message, WPARAM wParam, LPARAM lParam) override
+        {
+            if (message == WM_CLOSE)
+            {
+                OnCancel();
+                return 0;
+            }
+            if (message == WM_DESTROY)
+            {
+                controlsReady = false;
+                grid.DetachForDestroy();
+                active = nullptr; // Rebind the saved draft if the HWND is recreated.
+            }
+            if (message == WM_SIZE && controlsReady && wParam != SIZE_MINIMIZED)
+                Layout();
+            if (message == WM_GETMINMAXINFO && controlsReady)
+            {
+                const LRESULT result = CDialog::WindowProc(message, wParam, lParam);
+                auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+                CRect minimum = Bounds(0, 0, 410, 285);
+                ::AdjustWindowRectEx(&minimum, GetStyle(), FALSE, GetExStyle());
+                info->ptMinTrackSize.x = minimum.Width();
+                info->ptMinTrackSize.y = minimum.Height();
+                return result;
+            }
+
+            if (message == WM_COMMAND && controlsReady)
+            {
+                const UINT id = LOWORD(wParam);
+                const UINT code = HIWORD(wParam);
+                if (id == SearchID && code == EN_CHANGE)
+                {
+                    PopulateList();
+                    return 0;
+                }
+                if (id == ListID && code == LBN_SELCHANGE)
+                {
+                    if (!SelectFunction(SelectedFunction()))
+                    {
+                        list.SetCurSel(RowForFunction(activeIndex));
+                        AfxMessageBox(_T("Unable to prepare the selected function. Check its parameter metadata."), MB_ICONEXCLAMATION);
+                    }
+                    return 0;
+                }
+                if (id == ListID && code == LBN_DBLCLK)
+                {
+                    FocusArguments();
+                    return 0;
+                }
+                if (id == ExpressionID && code == BN_CLICKED)
+                {
+                    ToggleExpression();
+                    return 0;
+                }
+            }
+            return CDialog::WindowProc(message, wParam, lParam);
+        }
+    };
+}
+
+bool CJsRichEditCtrl::Impl::IsFunctionWizardVisible() const
+{
+    return functionWizard && functionWizard->GetSafeHwnd() && functionWizard->IsWindowVisible();
+}
+
+void CJsRichEditCtrl::Impl::ToggleFunctionWizard()
+{
+    if (destroyed || !edit.GetSafeHwnd())
         return;
 
-	const auto &entry = host->intrinsics[indices[static_cast<size_t>(selected)]];
-	tstring insertion(entry.name.GetString());
-	insertion += _T("()");
+    if (IsFunctionWizardVisible())
+    {
+        functionWizard->Hide(true);
+        return;
+    }
 
-	CHARRANGE range;
-    host->edit.GetSel(range);
+    if (!functionWizard)
+        functionWizard = new FunctionWizard(owner, intrinsics, &uiFont);
 
-	// The child is always a Unicode window, including in TCHAR/MBCS host builds.
-    ::SendMessage(host->edit.GetSafeHwnd(), EM_REPLACESEL, TRUE,
-        reinterpret_cast<LPARAM>(insertion.c_str()));
-
-	const long caret = range.cpMin + static_cast<long>(insertion.size()) - 1;
-    host->edit.SetSel(caret, caret);
-    host->edit.SetFocus();
+    CWnd* parent = owner.GetTopLevelParent();
+    if (!functionWizard->Open(parent ? parent : &owner))
+    {
+        DestroyFunctionWizard();
+        lastError = _T("Unable to create the function wizard.");
+    }
 }
 
-BOOL CJsRichEditCtrl::Impl::Popup::PreTranslateMessage(MSG* message)
+void CJsRichEditCtrl::Impl::DestroyFunctionWizard()
+{
+    if (!functionWizard)
+        return;
+    FunctionWizard* wizard = functionWizard;
+    functionWizard = nullptr;
+    if (wizard->GetSafeHwnd())
+        wizard->DestroyWindow();
+    delete wizard;
+}
+
+void CJsRichEditCtrl::Impl::SyncFunctionWizard(bool editorVisible)
+{
+    if (!IsFunctionWizardVisible())
+        return;
+    if (!editorVisible)
+        functionWizard->Hide(false);
+    else
+        functionWizard->RefreshEditorState();
+}
+
+void CJsRichEditCtrl::Impl::RefreshFunctionWizardRegistry()
+{
+    if (functionWizard)
+        functionWizard->RefreshRegistry(intrinsics);
+}
+
+BOOL CJsRichEditCtrl::Impl::ColorPopup::PreTranslateMessage(MSG* message)
 {
     if (message->message == WM_KEYDOWN && message->wParam == VK_ESCAPE)
     {
@@ -1658,7 +2888,7 @@ BOOL CJsRichEditCtrl::Impl::Popup::PreTranslateMessage(MSG* message)
     }
 
 	if (message->message == WM_KEYDOWN &&
-        (message->wParam == VK_RETURN || (colors && message->wParam == VK_SPACE)) &&
+        (message->wParam == VK_RETURN || message->wParam == VK_SPACE) &&
         message->hwnd == list.GetSafeHwnd())
     {
         SendMessage(WM_COMMAND, MAKEWPARAM(201, LBN_DBLCLK), reinterpret_cast<LPARAM>(list.GetSafeHwnd()));
@@ -1671,51 +2901,31 @@ BOOL CJsRichEditCtrl::Impl::Popup::PreTranslateMessage(MSG* message)
 	return CWnd::PreTranslateMessage(message);
 }
 
-LRESULT CJsRichEditCtrl::Impl::Popup::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CJsRichEditCtrl::Impl::ColorPopup::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (message == WM_CREATE)
     {
         list.popup = this;
         const DWORD child = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
-        DWORD listStyle = child | WS_VSCROLL | WS_BORDER | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
+        const DWORD listStyle = child | WS_VSCROLL | WS_BORDER | LBS_NOTIFY |
+            LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS;
 
-		if (colors)
-            listStyle |= LBS_OWNERDRAWFIXED | LBS_HASSTRINGS;
-        else
-            listStyle |= WS_HSCROLL;
-
-		if (!list.Create(listStyle, CRect(0, 0, 0, 0), this, 201))
+        if (!list.Create(listStyle, CRect(0, 0, 0, 0), this, 201))
             return -1;
+        list.SetFont(&host->uiFont);
+        list.SetItemHeight(0, host->Scale(28));
 
-		list.SetFont(&host->uiFont);
-
-		if (colors)
-            list.SetItemHeight(0, host->Scale(28));
-
-		if (!help.Create(_T(""), WS_CHILD | WS_VISIBLE | SS_LEFT, CRect(0, 0, 0, 0), this, 202))
+        if (!help.Create(_T(""), WS_CHILD | WS_VISIBLE | SS_LEFT, CRect(0, 0, 0, 0), this, 202) ||
+            !primary.Create(_T("Save"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 203) ||
+            !secondary.Create(_T("Reload"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 204) ||
+            !defaults.Create(_T("Defaults"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 205) ||
+            !close.Create(_T("Close"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 206))
             return -1;
-
-		help.SetFont(&host->uiFont);
-        primary.Create(colors ? _T("Save") : _T("Insert call"), child | BS_PUSHBUTTON,
-            CRect(0, 0, 0, 0), this, 203);
-
-		close.Create(_T("Close"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 206);
+        help.SetFont(&host->uiFont);
         primary.SetFont(&host->uiFont);
+        secondary.SetFont(&host->uiFont);
+        defaults.SetFont(&host->uiFont);
         close.SetFont(&host->uiFont);
-
-		if (colors)
-        {
-            secondary.Create(_T("Reload"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 204);
-            defaults.Create(_T("Defaults"), child | BS_PUSHBUTTON, CRect(0, 0, 0, 0), this, 205);
-            secondary.SetFont(&host->uiFont);
-            defaults.SetFont(&host->uiFont);
-        }
-        else
-        {
-            search.CreateEx(WS_EX_CLIENTEDGE, _T("EDIT"), _T(""), child | ES_AUTOHSCROLL, CRect(0, 0, 0, 0), this, 207);
-            search.SetFont(&host->uiFont);
-            ::SendMessageW(search.GetSafeHwnd(), EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Filter functions or parameters"));
-        }
 
 		return 0;
     }
@@ -1740,14 +2950,14 @@ LRESULT CJsRichEditCtrl::Impl::Popup::WindowProc(UINT message, WPARAM wParam, LP
         return 0;
     }
 
-	if (message == WM_MEASUREITEM && colors)
+	if (message == WM_MEASUREITEM)
     {
         auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
         measure->itemHeight = host->Scale(28);
         return TRUE;
     }
 
-	if (message == WM_DRAWITEM && colors)
+	if (message == WM_DRAWITEM)
     {
         const auto* draw = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (draw->itemID >= static_cast<UINT>(ColorItem::Count))
@@ -1792,19 +3002,13 @@ LRESULT CJsRichEditCtrl::Impl::Popup::WindowProc(UINT message, WPARAM wParam, LP
             return 0;
         }
 
-		if (!colors && id == 207 && notification == EN_CHANGE)
-        {
-            Populate();
-            return 0;
-        }
-
 		if (id == 201 && notification == LBN_SELCHANGE)
         {
             UpdateHelp();
             return 0;
         }
 
-		const bool choose = colors && id == 201 && notification == LBN_DBLCLK;
+		const bool choose = id == 201 && notification == LBN_DBLCLK;
         if (choose)
         {
             const int selected = list.GetCurSel();
@@ -1823,7 +3027,7 @@ LRESULT CJsRichEditCtrl::Impl::Popup::WindowProc(UINT message, WPARAM wParam, LP
 			return 0;
         }
 
-		if (colors && id == 203)
+		if (id == 203)
         {
             if (!host->owner.SaveColors())
                 help.SetWindowText(_T("Save hook returned false; implement SaveColorConfiguration()."));
@@ -1833,7 +3037,7 @@ LRESULT CJsRichEditCtrl::Impl::Popup::WindowProc(UINT message, WPARAM wParam, LP
 			return 0;
         }
 
-		if (colors && id == 204)
+		if (id == 204)
         {
             if (!host->owner.LoadColors())
                 help.SetWindowText(_T("Load hook returned false; current colors were retained."));
@@ -1841,15 +3045,9 @@ LRESULT CJsRichEditCtrl::Impl::Popup::WindowProc(UINT message, WPARAM wParam, LP
 			return 0;
         }
 
-		if (colors && id == 205)
+		if (id == 205)
         {
             host->owner.SetColors(ColorConfig());
-            return 0;
-        }
-
-		if (!colors && (id == 203 || (id == 201 && notification == LBN_DBLCLK)))
-        {
-            InsertFunction();
             return 0;
         }
     }
@@ -1913,8 +3111,7 @@ LRESULT CJsRichEditCtrl::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
 				m_impl->MarkDirty();
 				if (m_impl->colorPopup.GetSafeHwnd())
 					m_impl->colorPopup.ShowWindow(SW_HIDE);
-				if (m_impl->functionPopup.GetSafeHwnd())
-					m_impl->functionPopup.ShowWindow(SW_HIDE);
+                m_impl->SyncFunctionWizard(false);
 			}
 			break;
 
@@ -2019,9 +3216,7 @@ void CJsRichEditCtrl::SetText(LPCTSTR text)
 void CJsRichEditCtrl::SetReadOnly(bool readOnly)
 {
     m_impl->edit.SetReadOnly(readOnly ? TRUE : FALSE);
-
-	if (m_impl->functionPopup.GetSafeHwnd())
-        m_impl->functionPopup.UpdateHelp();
+    m_impl->SyncFunctionWizard(IsWindowVisible() && m_impl->edit.IsWindowVisible());
 }
 
 void CJsRichEditCtrl::GoTo(int line, int column)
@@ -2142,18 +3337,14 @@ void CJsRichEditCtrl::RegisterIntrinsic(LPCTSTR name, LPCTSTR parameters, LPCTST
     found->description = description ? description : _T("");
 
 	m_impl->MarkDirty();
-
-	if (m_impl->functionPopup.GetSafeHwnd())
-        m_impl->functionPopup.Populate();
+    m_impl->RefreshFunctionWizardRegistry();
 }
 
 void CJsRichEditCtrl::ClearIntrinsics()
 {
     m_impl->intrinsics.clear();
     m_impl->MarkDirty();
-
-	if (m_impl->functionPopup.GetSafeHwnd())
-        m_impl->functionPopup.Populate();
+    m_impl->RefreshFunctionWizardRegistry();
 }
 
 const std::vector<CJsRichEditCtrl::IntrinsicFunction> &CJsRichEditCtrl::GetIntrinsics() const
@@ -2163,7 +3354,7 @@ const std::vector<CJsRichEditCtrl::IntrinsicFunction> &CJsRichEditCtrl::GetIntri
 
 void CJsRichEditCtrl::ShowIntrinsicFunctions()
 {
-    m_impl->functionPopup.Open(false);
+    m_impl->ToggleFunctionWizard();
 }
 
 void CJsRichEditCtrl::SetConfigurationContext(LPCTSTR context)
@@ -2233,7 +3424,7 @@ bool CJsRichEditCtrl::SaveColorConfiguration(LPCTSTR context, const ColorConfig 
 
 void CJsRichEditCtrl::ShowColorConfiguration()
 {
-    m_impl->colorPopup.Open(true);
+    m_impl->colorPopup.Open();
 }
 
 void CJsRichEditCtrl::SetEditorFont(LPCTSTR face, int pointSize)

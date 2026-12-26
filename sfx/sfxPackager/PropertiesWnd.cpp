@@ -94,7 +94,6 @@ int CPropertiesWnd::OnCreate(LPCREATESTRUCT lpCreateStruct)
 
 	m_wndObjectCombo.AddString(_T("Package"));
 	m_wndObjectCombo.AddString(_T("File"));
-	m_wndObjectCombo.AddString(_T("Settings"));
 	m_wndObjectCombo.SetCurSel(0);
 
 	if (!m_wndPropList.Create(WS_VISIBLE | WS_CHILD, rectDummy, this, CID_PROPGRID))

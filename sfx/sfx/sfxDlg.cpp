@@ -238,7 +238,8 @@ void CSfxDlg::OnBnClickedOk()
 		switch (::MessageBox(GetSafeHwnd(), s, _T("Path Not Found - Create?"), MB_OKCANCEL | MB_ICONHAND))
 		{
 			case IDOK:
-				FLZACreateDirectories(theApp.m_InstallPath);
+				if (!(theApp.m_Flags & SFX_FLAG_UNINSTALL) && !theApp.m_TestOnlyMode)
+					FLZACreateDirectories(theApp.m_InstallPath);
 				break;
 
 			case IDCANCEL:
@@ -247,8 +248,19 @@ void CSfxDlg::OnBnClickedOk()
 		}
 	}
 
-	ULARGE_INTEGER freespace;
-	GetDiskFreeSpaceEx(theApp.m_InstallPath, &freespace, NULL, NULL);
+	ULARGE_INTEGER freespace = {};
+	std::wstring freePath = CInstallJournal::Absolute(theApp.m_InstallPath);
+	while (!freePath.empty() && !PathFileExists(freePath.c_str()))
+	{
+		auto parent = CInstallJournal::Parent(freePath);
+		if (parent == freePath) break;
+		freePath = parent;
+	}
+	if (!GetDiskFreeSpaceEx(freePath.c_str(), &freespace, NULL, NULL))
+	{
+		::MessageBox(GetSafeHwnd(), _T("Unable to check free space at the selected location."), _T("Invalid install path"), MB_OK | MB_ICONERROR);
+		return;
+	}
 	if ((LONGLONG)freespace.QuadPart < theApp.m_SpaceRequired.QuadPart)
 	{
 		CString s;

@@ -518,7 +518,7 @@ const TCHAR *BuildPostInstallScriptPreamble(tstring &preamble, const TCHAR *inst
 
 inline bool BlankScript(const TCHAR *script)
 {
-	return (!script && !*script) ? true : false;
+	return !script || !*script;
 }
 
 void RunScript(const TCHAR *preamble, const TCHAR *script, const TCHAR *snippet, const TCHAR *scripttype)
@@ -602,6 +602,40 @@ DWORD CProgressDlg::RunInstall()
 
 	theApp.m_js.addNative(_T("function Skip()"), scSkip, (void *)&skip);
 
+	// Start the journal before any pre-install operations. A registered journal
+	// is also available after an unexpected process termination.
+	auto &journal = theApp.m_InstallJournal;
+	if ((theApp.m_Flags & SFX_FLAG_UNINSTALL) && !theApp.m_TestOnlyMode)
+	{
+		HRSRC resource = FindResource(nullptr, _T("SFX_UNINSTALLER"), _T("SFX"));
+		HGLOBAL data = resource ? LoadResource(nullptr, resource) : nullptr;
+		const void *binary = data ? LockResource(data) : nullptr;
+		TCHAR self[MAX_PATH] = {};
+		GetModuleFileName(nullptr, self, MAX_PATH);
+		auto name = CInstallJournal::VersionString(self, L"ProductName");
+		if (name.empty()) name = (LPCTSTR)theApp.m_Caption;
+		auto publisher = CInstallJournal::VersionString(self, L"CompanyName");
+		auto version = CInstallJournal::VersionString(self, L"ProductVersion");
+		if (version.empty()) version = (LPCTSTR)theApp.m_VersionID;
+		bool ready = binary && journal.Begin(binary, SizeofResource(nullptr, resource),
+			name.c_str(), publisher.c_str(), version.c_str(), theApp.m_InstallPath);
+		if (ready)
+			ready = journal.CreateDirectories(theApp.m_InstallPath);
+		if (!ready)
+		{
+			journal.Finish();
+			theApp.Echo(_T("Unable to initialize the uninstall journal. Installation has stopped.\r\n"));
+			if (!theApp.m_bRunAutomated)
+				MessageBox(_T("Unable to initialize the uninstall journal. No package files were extracted."), _T("Installation failed"), MB_OK | MB_ICONERROR);
+			if (auto button = GetDlgItem(IDOK)) { button->SetWindowText(_T("Close")); button->EnableWindow(TRUE); }
+			if (auto button = GetDlgItem(IDCANCEL)) button->EnableWindow(FALSE);
+			m_Thread = nullptr;
+			if (theApp.m_bRunAutomated) ExitProcess(-1);
+			AfxEndThread(-1);
+			return 1;
+		}
+	}
+
 	tstring preinstallPreamble;
 	RunScript(BuildPreInstallScriptPreamble(preinstallPreamble, theApp.m_InstallPath), theApp.m_Script[CSfxApp::EScriptType::PREINSTALL].c_str(), nullptr, _T("PREINSTALL"));
 
@@ -634,18 +668,21 @@ DWORD CProgressDlg::RunInstall()
 			{
 				CPasswordDlg pd(nullptr);
 				if (pd.DoModal() == IDCANCEL)
-					ExitProcess(-10);
+				{
+					cancelled = true;
+					extract_ok = false;
+				}
 			}
 
 			const TCHAR *password = theApp.m_Password.IsEmpty() ? nullptr : (LPCTSTR)(theApp.m_Password);
 
-			auto ext_result = IExtractor::CreateExtractor(&pie, pah, password);
+			auto ext_result = cancelled ? IExtractor::CR_UNKNOWN_ERROR : IExtractor::CreateExtractor(&pie, pah, password);
 
 			switch (ext_result)
 			{
 				case IExtractor::CR_BADPASSWORD:
 					MessageBox(_T("The password entered is incorrect; unable to proceed. This installer will now close."), _T("Password Incorrect"), MB_OK);
-					ExitProcess(-11);
+					extract_ok = false;
 					break;
 
 				case IExtractor::CR_OK:
@@ -658,9 +695,20 @@ DWORD CProgressDlg::RunInstall()
 					m_Progress.SetRange32(0, (int)maxi);
 
 					pie->SetBaseOutputPath((LPCTSTR)(theApp.m_InstallPath));
+					if (journal.Active())
+						pie->SetOutputObserver(
+							[](void* context, const TCHAR* path) { return static_cast<CInstallJournal*>(context)->PrepareFile(path); },
+							[](void* context, const TCHAR* path, HANDLE file) { return static_cast<CInstallJournal*>(context)->RecordFile(path, file); },
+							&journal);
 
 					for (size_t i = 0; (i < maxi) && !cancelled; i++)
 					{
+						if (journal.Active() && !journal.Healthy())
+						{
+							extract_ok = false;
+							theApp.Echo(_T("Uninstall journal write failed. Installation stopped.\r\n"));
+							break;
+						}
 						if (WaitForSingleObject(m_CancelEvent, 0) != WAIT_TIMEOUT)
 						{
 							msg.Format(_T("Operation cancelled.\r\n"));
@@ -673,7 +721,10 @@ DWORD CProgressDlg::RunInstall()
 						uint64_t usize;
 						FILETIME created_time, modified_time;
 						if (!pie->GetFileInfo(i, &fname, &fpath, NULL, &usize, &created_time, &modified_time, &prefile_snippet, &postfile_snippet))
+						{
+							extract_ok = false;
 							continue;
+						}
 
 						PARSEDURL urlinf = {0};
 						urlinf.cbSize = sizeof(PARSEDURL);
@@ -698,7 +749,8 @@ DWORD CProgressDlg::RunInstall()
 
 								if ((er == IExtractor::ER_SPAN) && !pah->Span())
 								{
-									// report error
+										er = IExtractor::ER_UNKNOWN_ERROR;
+										break;
 								}
 							}
 
@@ -737,7 +789,7 @@ DWORD CProgressDlg::RunInstall()
 								if (!theApp.m_TestOnlyMode)
 								{
 									PathRemoveFileSpec(dir);
-									FLZACreateDirectories(dir);
+									if (!journal.Active()) FLZACreateDirectories(dir);
 
 									m_IndividualProgress.ShowWindow(SW_SHOW);
 
@@ -748,6 +800,7 @@ DWORD CProgressDlg::RunInstall()
 
 									if (!dlok)
 									{
+										extract_ok = false;
 										msg.Format(_T("[download failed]\r\n"));
 										break;
 									}
@@ -756,6 +809,7 @@ DWORD CProgressDlg::RunInstall()
 								HANDLE dlfh = CreateFile(ffull.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, NULL);
 								if (dlfh == INVALID_HANDLE_VALUE)
 								{
+									extract_ok = false;
 									msg.Format(_T("[file error]\r\n"));
 									break;
 								}
@@ -806,20 +860,46 @@ DWORD CProgressDlg::RunInstall()
 						if (er == IExtractor::ER_OK)
 							RunScript(file_scripts_preamble.c_str(), theApp.m_Script[CSfxApp::EScriptType::POSTFILE].c_str(), postfile_snippet.c_str(), _T("POSTFILE"));
 					}
+					break;
 				}
+				default: extract_ok = false; break;
 			}
 
-			IExtractor::DestroyExtractor(&pie);
+			if (pie) IExtractor::DestroyExtractor(&pie);
 
 			if (pah)
 				pah->Release();
 		}
+		else extract_ok = false;
 
 		CloseHandle(hfile);
 	}
 
+	else extract_ok = false;
+	if (WaitForSingleObject(m_CancelEvent, 0) != WAIT_TIMEOUT)
+	{
+		cancelled = true;
+		extract_ok = false;
+	}
+	if (journal.Active() && !journal.Healthy()) extract_ok = false;
+
 	tstring postinstallPreamble;
 	RunScript(BuildPostInstallScriptPreamble(postinstallPreamble, theApp.m_InstallPath, cancelled, extract_ok), theApp.m_Script[CSfxApp::EScriptType::POSTINSTALL].c_str(), nullptr, _T("POSTINSTALL"));
+
+	if (journal.Active())
+	{
+		if (WaitForSingleObject(m_CancelEvent, 0) != WAIT_TIMEOUT) { cancelled = true; extract_ok = false; }
+		if (!journal.Finish()) extract_ok = false;
+		if (cancelled || !extract_ok)
+		{
+			std::vector<std::wstring> failures;
+			theApp.Echo(_T("Rolling back recorded installation artifacts...\r\n"));
+			if (journal.RemoveArtifacts({}, failures) && journal.RemoveRegistrationAndJournal())
+				journal.RemoveSelf(false);
+			else
+				theApp.Echo(_T("Rollback incomplete. The uninstaller is retained for retry.\r\n"));
+		}
+	}
 
 	msg.Format(_T("Done.\r\n"));
 	theApp.Echo(msg);
@@ -855,10 +935,9 @@ DWORD CProgressDlg::RunInstall()
 	}
 
 	m_Thread = nullptr;
-	AfxEndThread(0);
-
 	if (theApp.m_bRunAutomated)
 		ExitProcess(extract_ok ? 0 : -1);
+	AfxEndThread(0);
 
 	return ret;
 }

@@ -761,18 +761,17 @@ void CWTFPropertyGridProperty::Reposition(int& y)
 		CRect rectName = m_Rect;
 		rectName.right = m_pWndList->m_rectList.left + m_pWndList->m_nLeftColumnWidth;
 
-		if (IsWindow(m_pWndList->m_ToolTip.GetSafeHwnd()))
+		if (::IsWindow(m_pWndList->m_ToolTip.GetSafeHwnd()) && ::IsWindow(m_pWndList->GetSafeHwnd()))
 		{
-			m_pWndList->m_ToolTip.AddTool(m_pWndList, LPSTR_TEXTCALLBACK, rectName, m_pWndList->m_nTooltipsCount + 1);
-			m_pWndList->m_nTooltipsCount ++;
+			if (m_pWndList->m_ToolTip.AddTool(m_pWndList, LPSTR_TEXTCALLBACK, rectName, m_pWndList->m_nTooltipsCount + 1))
+				m_pWndList->m_nTooltipsCount++;
 
 			if (!IsGroup())
 			{
 				CRect rectValue = m_Rect;
 				rectValue.left = rectName.right + 1;
-				m_pWndList->m_ToolTip.AddTool(m_pWndList, LPSTR_TEXTCALLBACK, rectValue, m_pWndList->m_nTooltipsCount + 1);
-
-				m_pWndList->m_nTooltipsCount ++;
+				if (m_pWndList->m_ToolTip.AddTool(m_pWndList, LPSTR_TEXTCALLBACK, rectValue, m_pWndList->m_nTooltipsCount + 1))
+					m_pWndList->m_nTooltipsCount++;
 			}
 		}
 	}
@@ -2724,14 +2723,16 @@ void CWTFPropertyGridCtrl::Init()
 
 	m_wndScrollVert.Create(WS_CHILD | WS_VISIBLE | SBS_VERT, rectDummy, this, AFX_ID_SCROLL_VERT);
 
-	m_ToolTip.Create(this, TTS_ALWAYSTIP);
-	m_ToolTip.Activate(TRUE);
-	if (GetGlobalData()->m_nMaxToolTipWidth != -1)
+	if (m_ToolTip.Create(this, TTS_ALWAYSTIP))
 	{
-		m_ToolTip.SetMaxTipWidth(GetGlobalData()->m_nMaxToolTipWidth);
-	}
+		m_ToolTip.Activate(TRUE);
+		if (GetGlobalData()->m_nMaxToolTipWidth != -1)
+		{
+			m_ToolTip.SetMaxTipWidth(GetGlobalData()->m_nMaxToolTipWidth);
+		}
 
-	m_ToolTip.SetWindowPos(&wndTop, -1, -1, -1, -1, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOSIZE);
+		m_ToolTip.SetWindowPos(&wndTop, -1, -1, -1, -1, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOSIZE);
+	}
 
 	m_IPToolTip.Create(this);
 
@@ -2834,14 +2835,12 @@ void CWTFPropertyGridCtrl::ReposProperties()
 	ASSERT_VALID(this);
 	m_lstTerminalProps.RemoveAll();
 
-	if (m_ToolTip.GetSafeHwnd() != NULL)
+	while (m_nTooltipsCount > 0 && ::IsWindow(m_ToolTip.GetSafeHwnd()) && ::IsWindow(GetSafeHwnd()))
 	{
-		while (m_nTooltipsCount > 0)
-		{
-			m_ToolTip.DelTool(this, m_nTooltipsCount);
-			m_nTooltipsCount--;
-		}
+		m_ToolTip.DelTool(this, m_nTooltipsCount);
+		m_nTooltipsCount--;
 	}
+	m_nTooltipsCount = 0;
 
 	int y = m_rectList.top - m_nRowHeight * m_nVertScrollOffset - 1;
 
@@ -3442,7 +3441,7 @@ void CWTFPropertyGridCtrl::TrackDescr(int nOffset)
 
 void CWTFPropertyGridCtrl::TrackToolTip(CPoint point)
 {
-	if (m_bTracking || m_bTrackingDescr)
+	if (!::IsWindow(m_IPToolTip.GetSafeHwnd()) || m_bTracking || m_bTrackingDescr)
 	{
 		return;
 	}
@@ -3591,20 +3590,25 @@ void CWTFPropertyGridCtrl::RemoveAll()
 {
 	ASSERT_VALID(this);
 
-	while (!m_lstProps.IsEmpty())
-	{
-		delete m_lstProps.RemoveHead();
-	}
+	// Clear references before destroying an in-place edit control; its
+	// focus notifications can arrive synchronously during row destruction.
+	m_pSel = NULL;
+	m_pAccProp = NULL;
+	m_lstTerminalProps.RemoveAll();
 
-	while (m_nTooltipsCount > 0)
+	// An owned tooltip can already have lost its HWND during shutdown.
+	// Do not pass it (or a dead owner) to CToolTipCtrl::DelTool.
+	while (m_nTooltipsCount > 0 && ::IsWindow(m_ToolTip.GetSafeHwnd()) && ::IsWindow(GetSafeHwnd()))
 	{
 		m_ToolTip.DelTool(this, m_nTooltipsCount);
 		m_nTooltipsCount--;
 	}
+	m_nTooltipsCount = 0;
 
-	m_lstTerminalProps.RemoveAll();
-
-	m_pSel = NULL;
+	while (!m_lstProps.IsEmpty())
+	{
+		delete m_lstProps.RemoveHead();
+	}
 }
 
 CWTFPropertyGridProperty* CWTFPropertyGridCtrl::GetProperty(int nIndex) const
@@ -4035,10 +4039,12 @@ BOOL CWTFPropertyGridCtrl::EndEditItem(BOOL bUpdateData/* = TRUE*/)
 
 BOOL CWTFPropertyGridCtrl::PreTranslateMessage(MSG* pMsg)
 {
+	const bool hasTooltip = ::IsWindow(m_ToolTip.GetSafeHwnd());
 	switch (pMsg->message)
 	{
 	case WM_KEYDOWN:
-		m_ToolTip.RelayEvent(pMsg);
+		if (hasTooltip)
+			m_ToolTip.RelayEvent(pMsg);
 		m_IPToolTip.Hide();
 		break;
 
@@ -4055,12 +4061,14 @@ BOOL CWTFPropertyGridCtrl::PreTranslateMessage(MSG* pMsg)
 	case WM_NCLBUTTONUP:
 	case WM_NCRBUTTONUP:
 	case WM_NCMBUTTONUP:
-		m_ToolTip.RelayEvent(pMsg);
+		if (hasTooltip)
+			m_ToolTip.RelayEvent(pMsg);
 		m_IPToolTip.Hide();
 		break;
 
 	case WM_MOUSEMOVE:
-		m_ToolTip.RelayEvent(pMsg);
+		if (hasTooltip)
+			m_ToolTip.RelayEvent(pMsg);
 
 		if (pMsg->wParam == 0) // No buttons pressed
 		{
@@ -5160,7 +5168,8 @@ BOOL CWTFPropertyGridCtrl::OnNotify(WPARAM wParam, LPARAM lParam, LRESULT* pResu
 	NMHDR* pNMHDR = (NMHDR*)lParam;
 	ENSURE(pNMHDR != NULL);
 
-	if (pNMHDR->code == TTN_SHOW)
+	if (pNMHDR->code == TTN_SHOW && pNMHDR->hwndFrom == m_ToolTip.GetSafeHwnd() &&
+		::IsWindow(m_ToolTip.GetSafeHwnd()))
 	{
 		m_ToolTip.SetWindowPos(&wndTop, -1, -1, -1, -1, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOSIZE);
 	}
@@ -5170,15 +5179,23 @@ BOOL CWTFPropertyGridCtrl::OnNotify(WPARAM wParam, LPARAM lParam, LRESULT* pResu
 
 void CWTFPropertyGridCtrl::OnDestroy()
 {
+	// No row selection/accessibility pointers may survive the HWND.
+	m_pSel = NULL;
+	m_pAccProp = NULL;
+	m_lstTerminalProps.RemoveAll();
+
+	// Destroy owned tooltips if Windows has not already done so. No
+	// DelTool calls or relayout are needed while destroying this grid.
+	if (::IsWindow(m_IPToolTip.GetSafeHwnd()))
+		m_IPToolTip.DestroyWindow();
+	if (::IsWindow(m_ToolTip.GetSafeHwnd()))
+		m_ToolTip.DestroyWindow();
+	m_nTooltipsCount = 0;
+
 	while (!m_lstProps.IsEmpty())
 	{
 		delete m_lstProps.RemoveHead();
 	}
-
-	m_pSel = NULL;
-
-	m_IPToolTip.DestroyWindow();
-	m_ToolTip.DestroyWindow();
 
 	CWnd::OnDestroy();
 }
@@ -5187,7 +5204,7 @@ BOOL CWTFPropertyGridCtrl::OnNeedTipText(UINT /*id*/, NMHDR* pNMH, LRESULT* /*pR
 {
 	static CString strTipText;
 
-	if (m_ToolTip.GetSafeHwnd() == NULL || pNMH->hwndFrom != m_ToolTip.GetSafeHwnd())
+	if (!::IsWindow(m_ToolTip.GetSafeHwnd()) || pNMH->hwndFrom != m_ToolTip.GetSafeHwnd())
 	{
 		return FALSE;
 	}

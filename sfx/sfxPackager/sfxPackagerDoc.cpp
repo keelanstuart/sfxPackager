@@ -5,7 +5,7 @@
 	Furthermore, AUTHOR assumes no responsibility for any damages caused either directly or indirectly by the use of this software, nor vouches for
 	any fitness of purpose of this software.
 	All other copyrighted material contained herein is noted and rights attributed to individual copyright holders.
-	
+
 	For inquiries, contact: keelanstuart@gmail.com
 */
 
@@ -69,7 +69,7 @@ bool GetFileVersion(const TCHAR *filename, int &major, int &minor, int &release,
 			{
 				if (VerQueryValue(verData, _T("\\"), (LPVOID *)&lpBuffer, &size))
 				{
-					if (size)
+					if (size >= sizeof(VS_FIXEDFILEINFO))
 					{
 						VS_FIXEDFILEINFO *verInfo = (VS_FIXEDFILEINFO *)lpBuffer;
 						if (verInfo->dwSignature == 0xfeef04bd)
@@ -95,43 +95,245 @@ bool GetFileVersion(const TCHAR *filename, int &major, int &minor, int &release,
 	return ret;
 }
 
-#if 0
-wchar_t *FindWStringInMemory(const BYTE *mem, const wchar_t *str, size_t memlen)
+// VERSIONINFO is a tree of variable-length blocks, not an array of
+// fixed-size string buffers. Serialize it anew instead of finding/writing
+// placeholder text inside the version resource from the SFX template.
+namespace
 {
-	if (!mem || !str || !memlen)
-		return nullptr;
-
-	size_t strbytes = wcslen(str) * sizeof(wchar_t);
-	if (!strbytes || (strbytes > memlen))
-		return nullptr;
-
-	for (size_t i = 0; i <= memlen - strbytes; i++)
+	struct SVersionNumber
 	{
-		if (!memcmp(mem + i, str, strbytes))
-			return (wchar_t *)(mem + i);
+		WORD major = 1, minor = 0, release = 0, build = 0;
+
+		DWORD MS() const {
+			return (DWORD(major) << 16) | minor;
+		}
+		DWORD LS() const {
+			return (DWORD(release) << 16) | build;
+		}
+	};
+
+	bool ReadVersionNumber(const TCHAR *path, SVersionNumber &version)
+	{
+		int major, minor, release, build;
+		if (!GetFileVersion(path, major, minor, release, build))
+			return false;
+
+		version = {WORD(major), WORD(minor), WORD(release), WORD(build)};
+		return true;
 	}
 
-	return nullptr;
-}
-#else
-wchar_t *FindWStringInMemory(const BYTE *mem, const wchar_t *str, size_t memlen)
-{
-	if (!mem || !str || !memlen)
-		return nullptr;
-
-	size_t ss = wcslen(str);
-	if (!ss)
-		return nullptr;
-
-	for (size_t i = 0; i < memlen; i++, mem++)
+	bool ParseVersionNumber(const TCHAR *text, SVersionNumber &version)
 	{
-		if (!memcmp(mem, str, ss))
-			return (wchar_t *)mem;
+		// Accept 1 to 4 unsigned, 16-bit decimal components.
+		WORD parts[4] = { };
+		for (size_t i = 0; i < _countof(parts); i++)
+		{
+			if (*text < _T('0') || *text > _T('9'))
+				return false;
+
+			DWORD part = 0;
+			do
+			{
+				part = part * 10 + (*text++ - _T('0'));
+				if (part > 0xffff)
+					return false;
+			}
+			while (*text >= _T('0') && *text <= _T('9'));
+
+			parts[i] = WORD(part);
+			if (!*text)
+			{
+				version = {parts[0], parts[1], parts[2], parts[3]};
+				return true;
+			}
+			if (*text++ != _T('.'))
+				return false;
+		}
+		return false;
 	}
 
-	return nullptr;
+	CStringW VersionText(const SVersionNumber &v)
+	{
+		CStringW text;
+		text.Format(L"%u.%u.%u.%u", unsigned(v.major), unsigned(v.minor),
+					unsigned(v.release), unsigned(v.build));
+		return text;
+	}
+
+	// Every wLength field in a version resource is a WORD. Reject oversized
+	// data rather than truncating a string or overflowing a block length.
+	bool AppendVersionBytes(std::vector<BYTE> &data, const void *src, size_t bytes)
+	{
+		if (data.size() > 0xffff || bytes > 0xffff - data.size())
+			return false;
+
+		const size_t offset = data.size();
+		data.resize(offset + bytes);
+		if (bytes)
+			memcpy(data.data() + offset, src, bytes);
+		return true;
+	}
+
+	bool AlignVersionData(std::vector<BYTE> &data)
+	{
+		const BYTE zeros[3] = { };
+		return AppendVersionBytes(data, zeros, (4 - (data.size() & 3)) & 3);
+	}
+
+	bool BeginVersionBlock(std::vector<BYTE> &data, const wchar_t *key,
+						   WORD valueLength, WORD type, size_t &offset)
+	{
+		static_assert(sizeof(wchar_t) == 2, "VERSIONINFO keys are UTF-16");
+		if (!AlignVersionData(data))
+			return false;
+		offset = data.size();
+
+		const WORD header[] = {0, valueLength, type}; // wLength fixed up at EndVersionBlock.
+		return AppendVersionBytes(data, header, sizeof(header)) &&
+			AppendVersionBytes(data, key, (wcslen(key) + 1) * sizeof(wchar_t)) &&
+			AlignVersionData(data);
+	}
+
+	bool EndVersionBlock(std::vector<BYTE> &data, size_t offset)
+	{
+		if (offset > data.size() || data.size() - offset < sizeof(WORD) ||
+			data.size() - offset > 0xffff)
+			return false;
+		const WORD length = WORD(data.size() - offset);
+		memcpy(data.data() + offset, &length, sizeof(length));
+		return true;
+	}
+
+	bool AppendVersionString(std::vector<BYTE> &data, const wchar_t *key, const CStringW &value)
+	{
+		const size_t chars = size_t(value.GetLength()) + 1; // Include the terminator.
+		if (chars > 0xffff)
+			return false;
+
+		size_t block;
+		// Text wValueLength is measured in UTF-16 words; binary values use bytes.
+		return BeginVersionBlock(data, key, WORD(chars), 1, block) &&
+			AppendVersionBytes(data, value.GetString(), chars * sizeof(wchar_t)) &&
+			EndVersionBlock(data, block);
+	}
+
+	bool BuildVersionResource(std::vector<BYTE> &data, WORD language,
+							  const SVersionNumber &fileVersion, const SVersionNumber &productVersion,
+							  const CStringW &productVersionText, const CStringW &description,
+							  const CStringW &productName, const CStringW &copyright, const CStringW &company)
+	{
+		data.clear();
+
+		VS_FIXEDFILEINFO fixed = { };
+		fixed.dwSignature = 0xFEEF04BD;
+		fixed.dwStrucVersion = 0x00010000;
+		fixed.dwFileVersionMS = fileVersion.MS();
+		fixed.dwFileVersionLS = fileVersion.LS();
+		fixed.dwProductVersionMS = productVersion.MS();
+		fixed.dwProductVersionLS = productVersion.LS();
+		fixed.dwFileFlagsMask = VS_FFI_FILEFLAGSMASK;
+		fixed.dwFileOS = VOS_NT_WINDOWS32;
+		fixed.dwFileType = VFT_APP;
+
+		const WORD codePage = 1200; // Unicode.
+		CStringW tableKey;
+		tableKey.Format(L"%04x%04x", unsigned(language), unsigned(codePage));
+		const WORD translation[] = {language, codePage};
+
+		size_t root, stringInfo, stringTable, varInfo, var;
+		const CStringW empty(L""), stubName(L"sfx.exe");
+
+		// VS_VERSION_INFO
+		//   VS_FIXEDFILEINFO (binary)
+		//   StringFileInfo -> language/code-page table -> string values
+		//   VarFileInfo    -> Translation (binary language/code-page pair)
+		return BeginVersionBlock(data, L"VS_VERSION_INFO", WORD(sizeof(fixed)), 0, root) &&
+			AppendVersionBytes(data, &fixed, sizeof(fixed)) &&
+			BeginVersionBlock(data, L"StringFileInfo", 0, 1, stringInfo) &&
+			BeginVersionBlock(data, tableKey.GetString(), 0, 1, stringTable) &&
+			AppendVersionString(data, L"CompanyName", company) &&
+			AppendVersionString(data, L"FileDescription", description) &&
+			AppendVersionString(data, L"FileVersion", VersionText(fileVersion)) &&
+			AppendVersionString(data, L"InternalName", stubName) &&
+			AppendVersionString(data, L"LegalCopyright", copyright) &&
+			AppendVersionString(data, L"OriginalFilename", stubName) &&
+			AppendVersionString(data, L"ProductName", productName) &&
+			AppendVersionString(data, L"ProductVersion", productVersionText) &&
+			EndVersionBlock(data, stringTable) &&
+			EndVersionBlock(data, stringInfo) &&
+			BeginVersionBlock(data, L"VarFileInfo", 0, 1, varInfo) &&
+			BeginVersionBlock(data, L"Translation", WORD(sizeof(translation)), 0, var) &&
+			AppendVersionBytes(data, translation, sizeof(translation)) &&
+			EndVersionBlock(data, var) &&
+			EndVersionBlock(data, varInfo) &&
+			EndVersionBlock(data, root);
+	}
+
+	CString GetVersionProperty(CSfxPackagerDoc *pDoc, CSfxPackagerDoc::EDOCPROP id)
+	{
+		auto p = (*pDoc->m_Props)[id];
+		const TCHAR *value = p ? p->AsString() : nullptr;
+		return CString(value ? value : _T(""));
+	}
+
+	void GetPackageVersion(CSfxPackagerDoc *pDoc, const TCHAR *docpath,
+						   SVersionNumber &numeric, CStringW &display)
+	{
+		numeric = { };
+		CString version = GetVersionProperty(pDoc, CSfxPackagerDoc::VERSION);
+		version.Trim();
+		display = VersionText(numeric);
+
+		if (version.IsEmpty())
+			return;
+
+		// Resolve file references relative to the project, as the installer
+		// version ID and other package paths already do.
+		TCHAR path[MAX_PATH] = { };
+		if (version.GetLength() < MAX_PATH)
+		{
+			if (PathIsRelative(version))
+			{
+				if (!PathCombine(path, docpath, version))
+					path[0] = 0;
+			}
+			else
+				_tcscpy_s(path, version);
+		}
+		if (path[0] && PathFileExists(path))
+		{
+			if (ReadVersionNumber(path, numeric))
+				display = VersionText(numeric);
+			else
+				pDoc->LogMessage(COutputWnd::OT_BUILD,
+								 _T("WARNING: Version source has no readable file version; using 1.0.0.0.\r\n"));
+			return;
+		}
+
+		if (ParseVersionNumber(version, numeric))
+		{
+			display = VersionText(numeric);
+			return;
+		}
+
+		// The Appearance setting can also be a literal such as "2.0 beta".
+		// Preserve it as ProductVersion, but the fixed numeric value must
+		// consist of four 16-bit components. Do not embed missing file paths.
+		const TCHAR *ext = PathFindExtension(version);
+		if (version.Find(_T('\\')) >= 0 || version.Find(_T('/')) >= 0 ||
+			!_tcsicmp(ext, _T(".exe")) || !_tcsicmp(ext, _T(".dll")))
+		{
+			pDoc->LogMessage(COutputWnd::OT_BUILD,
+							 _T("WARNING: Version source file not found; using 1.0.0.0.\r\n"));
+		}
+		else
+		{
+			display = CStringW(version);
+			pDoc->LogMessage(COutputWnd::OT_BUILD,
+							 _T("WARNING: Package version is not a valid numeric version; keeping the displayed text and using numeric 1.0.0.0.\r\n"));
+		}
+	}
 }
-#endif
 
 #pragma pack(push, 1)
 typedef struct
@@ -166,14 +368,13 @@ typedef struct
 } ICONDATA_FILE;
 #pragma pack(pop)
 
-BOOL EnumResLangProc(HMODULE hMod, LPCTSTR lpszType, LPCTSTR lpszName, WORD wIDLanguage, LONG_PTR lParam)
+BOOL CALLBACK EnumResLangProc(HMODULE hMod, LPCTSTR lpszType, LPCTSTR lpszName, WORD wIDLanguage, LONG_PTR lParam)
 {
-	if ((lpszType == RT_VERSION) && (lpszName == MAKEINTRESOURCE(VS_VERSION_INFO)))
-	{
-		*(WORD *)lParam = wIDLanguage;
-		return FALSE;
-	}
-
+	UNREFERENCED_PARAMETER(hMod);
+	UNREFERENCED_PARAMETER(lpszType);
+	UNREFERENCED_PARAMETER(lpszName);
+	auto *languages = reinterpret_cast<std::vector<WORD> *>(lParam);
+	languages->push_back(wIDLanguage);
 	return TRUE;
 }
 
@@ -198,6 +399,7 @@ void Scramble(tstring &s)
 bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hFile, size_t spanIdx)
 {
 	bool ret = false;
+	hFile = INVALID_HANDLE_VALUE;
 
 	TCHAR docpath[MAX_PATH];
 	_tcscpy_s(docpath, pDoc->GetPathName());
@@ -216,19 +418,20 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 
 				TCHAR dir[MAX_PATH], *d = dir;
 				_tcscpy_s(dir, MAX_PATH, filename);
-				while (d && *(d++)) { if (*d == _T('/')) *d = _T('\\'); }
+				while (d && *(d++)) {
+					if (*d == _T('/')) *d = _T('\\');
+				}
 				PathRemoveFileSpec(dir);
 				FLZACreateDirectories(dir);
 
 				hFile = CreateFile(filename, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 				if (hFile != INVALID_HANDLE_VALUE)
 				{
-					DWORD cw;
-					WriteFile(hFile, pbuf, sfxsize, &cw, NULL);
+					DWORD cw = 0;
+					ret = WriteFile(hFile, pbuf, sfxsize, &cw, NULL) && (sfxsize == cw);
 
 					CloseHandle(hFile);
-
-					ret = (sfxsize == cw);
+					hFile = INVALID_HANDLE_VALUE;
 				}
 
 				FreeResource(hsfxload);
@@ -236,116 +439,39 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 		}
 	}
 
+	if (!ret)
+		return false;
+
 	EnumResourceTypes(NULL, (ENUMRESTYPEPROC)CSfxPackagerDoc::EnumTypesFunc, (LONG_PTR)pDoc);
 
 	HMODULE hmod = LoadLibraryEx(filename, NULL, DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
+	if (!hmod)
+		return false;
 	EnumResourceTypes(hmod, (ENUMRESTYPEPROC)CSfxPackagerDoc::EnumTypesFunc, (LONG_PTR)pDoc);
 
 	if (hmod)
 	{
-		// Load the existing version info from the sfx .exe and replace it with the metadata our user has given
-		BYTE *pverinfo = nullptr;
-		DWORD pverinfosz = 0;
-		WORD verlang = MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL);
-		HRSRC hir = FindResource(hmod, MAKEINTRESOURCE(VS_VERSION_INFO), RT_VERSION);
-		if (hir)
-		{
-			EnumResourceLanguages(hmod, RT_VERSION, MAKEINTRESOURCE(VS_VERSION_INFO), EnumResLangProc, (LONG_PTR)&verlang);
+		// Replace each language of the template's version resource. If the
+		// template has no VERSIONINFO at all, add an English (US) resource.
+		std::vector<WORD> versionLanguages;
+		EnumResourceLanguages(hmod, RT_VERSION, MAKEINTRESOURCE(VS_VERSION_INFO), EnumResLangProc, reinterpret_cast<LONG_PTR>(&versionLanguages));
 
-			HGLOBAL hgv = LoadResource(hmod, hir);
-			BYTE *pev = (BYTE *)LockResource(hgv);
-			pverinfosz = SizeofResource(hmod, hir);
+		if (versionLanguages.empty())
+			versionLanguages.push_back(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US));
 
-			if (pev && pverinfosz)
-			{
-				pverinfo = (BYTE *)malloc(pverinfosz);
-				if (pverinfo)
-				{
-					memcpy(pverinfo, pev, pverinfosz);
+		// File version identifies the packager which generated the installer.
+		SVersionNumber fileVersion, productVersion;
+		TCHAR exename[MAX_PATH] = { };
+		const DWORD exelen = GetModuleFileName(NULL, exename, DWORD(_countof(exename)));
+		if (exelen && exelen < _countof(exename))
+			ReadVersionNumber(exename, fileVersion);
 
-					// 3 WORDS preceed the string id
-					BYTE *pid = (BYTE *)wcsstr((wchar_t *)((BYTE *)pverinfo + (sizeof(WORD) * 3)), L"VS_VERSION_INFO");
-					if (pid)
-					{
-						pid += (sizeof(wchar_t) * 17);
-
-						VS_FIXEDFILEINFO *pffi = (VS_FIXEDFILEINFO *)pid;
-
-						if (pffi->dwSignature == 0xFEEF04BD)
-						{
-							// get the packager's version...
-							TCHAR exename[MAX_PATH];
-							_tcscpy_s(exename, theApp.m_pszHelpFilePath);
-							PathRemoveExtension(exename);
-							PathAddExtension(exename, _T(".exe"));
-
-							// ...and make the installer's FileVersion that version, so it can be tracked back in case of issues
-							int major, minor, release, build;
-
-							major = 1; minor = 0; release = 0; build = 0;
-							GetFileVersion(exename, major, minor, release, build);
-							pffi->dwFileVersionMS = (major << 16) | minor;
-							pffi->dwFileVersionLS = (release << 16) | build;
-
-							// Then get the version number from the file the user has said contains it... or use 1.0.0.0 if none was specified
-							major = 1; minor = 0; release = 0; build = 0;
-							CString vers;
-							auto pversion = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::VERSION];
-							if (pversion)
-								vers = pversion->AsString();
-							if (PathFileExists(vers))
-							{
-								GetFileVersion(vers, major, minor, release, build);
-							}
-							else
-							{
-								_stscanf(vers, _T("%d.%d.%d.%d"), &major, &minor, &release, &build);
-							}
-							pffi->dwProductVersionMS = (major << 16) | minor;
-							pffi->dwProductVersionLS = (release << 16) | build;
-
-							wchar_t *pcopyright = FindWStringInMemory(pverinfo, L"<LegalCopyright>", pverinfosz);
-							if (pcopyright)
-							{
-								auto _pcopyright = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::VERSION_COPYRIGHT];
-								if (_pcopyright)
-								{
-									wcsncpy_s(pcopyright, 128, _pcopyright->AsString(), 127);
-								}
-								else
-									*pcopyright = L'\0';
-							}
-
-							wchar_t *pfiledesc = FindWStringInMemory(pverinfo, L"<FileDescription>", pverinfosz);
-							if (pfiledesc)
-							{
-								auto _pfiledesc = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::VERSION_DESCRIPTION];
-								if (_pfiledesc)
-								{
-									wcsncpy_s(pfiledesc, 128, _pfiledesc->AsString(), 127);
-								}
-								else
-									*pfiledesc = L'\0';
-							}
-
-							wchar_t *pproductname = FindWStringInMemory(pverinfo, L"<ProductName>", pverinfosz);
-							if (pproductname)
-							{
-								auto _pproductname = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::VERSION_PRODUCTNAME];
-								if (_pproductname)
-								{
-									wcsncpy_s(pproductname, 128, _pproductname->AsString(), 127);
-								}
-								else
-									*pproductname = L'\0';
-							}
-						}
-					}
-				}
-			}
-
-			UnlockResource(hgv);
-		}
+		CStringW productVersionText;
+		GetPackageVersion(pDoc, docpath, productVersion, productVersionText);
+		const CStringW description(GetVersionProperty(pDoc, CSfxPackagerDoc::VERSION_DESCRIPTION));
+		const CStringW productName(GetVersionProperty(pDoc, CSfxPackagerDoc::VERSION_PRODUCTNAME));
+		const CStringW copyright(GetVersionProperty(pDoc, CSfxPackagerDoc::VERSION_COPYRIGHT));
+		const CStringW company(GetVersionProperty(pDoc, CSfxPackagerDoc::VERSION_COMPANY));
 
 		HRSRC hii = FindResource(hmod, _T("ICON"), RT_GROUP_ICON);
 		HGLOBAL hgi = LoadResource(hmod, hii);
@@ -366,14 +492,39 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 		HANDLE hbur = BeginUpdateResource(filename, FALSE);
 		BOOL bresult = FALSE;
 
+		if (!hbur)
+		{
+			CString error;
+			error.Format(_T("ERROR: Opening executable resources for update failed (Win32 error %lu).\r\n"), GetLastError());
+			pDoc->LogMessage(COutputWnd::OT_BUILD, error);
+
+			return false;
+		}
+
 		if (hbur)
 		{
-			// if we found some version info, we modified it above -- so update the resource now
-			if (pverinfo)
+			std::vector<BYTE> versionData;
+			for (WORD language : versionLanguages)
 			{
-				bresult = UpdateResource(hbur, RT_VERSION, MAKEINTRESOURCE(VS_VERSION_INFO), verlang, pverinfo, pverinfosz);
-				free(pverinfo);
-				pverinfo = nullptr;
+				if (!BuildVersionResource(versionData, language, fileVersion, productVersion,
+						productVersionText, description, productName, copyright, company))
+				{
+					pDoc->LogMessage(COutputWnd::OT_BUILD, _T("ERROR: Package metadata exceeds the VERSIONINFO resource size limit.\r\n"));
+					EndUpdateResource(hbur, TRUE);
+
+					return false;
+				}
+
+				if (!UpdateResource(hbur, RT_VERSION, MAKEINTRESOURCE(VS_VERSION_INFO),
+					language, versionData.data(), DWORD(versionData.size())))
+				{
+					CString error;
+					error.Format(_T("ERROR: Writing VERSIONINFO failed (Win32 error %lu).\r\n"), GetLastError());
+					pDoc->LogMessage(COutputWnd::OT_BUILD, error);
+					EndUpdateResource(hbur, TRUE);
+
+					return false;
+				}
 			}
 
 			tstring iconpathraw;
@@ -448,9 +599,11 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 			}
 
 			tstring imagepathraw;
+
 			auto pimage = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::IMAGE_FILE];
 			if (pimage)
 				imagepathraw = pimage->AsString();
+
 			if (!imagepathraw.empty())
 			{
 				TCHAR imgpath[MAX_PATH];
@@ -495,10 +648,12 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 				}
 			}
 
-			
+
 			auto pcaption = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::CAPTION];
+
 			CString spanstr;
 			spanstr.Format(_T(" (part %d)"), spanIdx + 1);
+
 			CString caption;
 			caption.Format(_T("%s%s"), pcaption->AsString(), spanIdx ? spanstr : (TCHAR *)_T(""));
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_CAPTION"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT), (void *)((LPCTSTR)caption), (caption.GetLength() + 1) * sizeof(TCHAR));
@@ -507,6 +662,7 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 			tstring defpath;
 			if (pdefpath)
 				defpath = pdefpath->AsString();
+
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_DEFAULTPATH"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT), (void *)((LPCTSTR)defpath.c_str()), DWORD(defpath.length() + 1) * sizeof(TCHAR));
 
 			tstring descraw;
@@ -620,59 +776,25 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 					scripts[i] = pDoc->m_Script[i];
 			}
 
-#if 0
-			tstring tmp_script;
-
-			tmp_script = scripts[CSfxPackagerDoc::EScriptType::INITIALIZE];
-			Scramble(tmp_script);
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_INITIALIZE"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)(tmp_script.c_str()),
-									 ((DWORD)tmp_script.length() + 1) * (DWORD)sizeof(TCHAR));
-
-			tmp_script = scripts[CSfxPackagerDoc::EScriptType::PREINSTALL];
-			Scramble(tmp_script);
-			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_PREINSTALL"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)(tmp_script.c_str()),
-									 ((DWORD)tmp_script.length() + 1) * (DWORD)sizeof(TCHAR));
-
-			tmp_script = scripts[CSfxPackagerDoc::EScriptType::PREFILE];
-			Scramble(tmp_script);
-			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_PREFILE"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)(tmp_script.c_str()),
-									 ((DWORD)tmp_script.length() + 1) * (DWORD)sizeof(TCHAR));
-
-			tmp_script = scripts[CSfxPackagerDoc::EScriptType::POSTFILE];
-			Scramble(tmp_script);
-			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_POSTFILE"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)(tmp_script.c_str()),
-									 ((DWORD)tmp_script.length() + 1) * (DWORD)sizeof(TCHAR));
-
-			tmp_script = scripts[CSfxPackagerDoc::EScriptType::POSTINSTALL];
-			Scramble(tmp_script);
-			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_POSTINSTALL"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)(tmp_script.c_str()),
-									 ((DWORD)tmp_script.length() + 1) * (DWORD)sizeof(TCHAR));
-#else
-			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_INITIALIZE"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::INITIALIZE]),
-									 (scripts[CSfxPackagerDoc::EScriptType::INITIALIZE].GetLength() + 1) * sizeof(TCHAR));
+				(void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::INITIALIZE]),
+				(scripts[CSfxPackagerDoc::EScriptType::INITIALIZE].GetLength() + 1) * sizeof(TCHAR));
 
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_PREINSTALL"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::PREINSTALL]),
-									 (scripts[CSfxPackagerDoc::EScriptType::PREINSTALL].GetLength() + 1) * sizeof(TCHAR));
+				(void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::PREINSTALL]),
+				(scripts[CSfxPackagerDoc::EScriptType::PREINSTALL].GetLength() + 1) * sizeof(TCHAR));
 
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_PREFILE"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::PREFILE]),
-									 (scripts[CSfxPackagerDoc::EScriptType::PREFILE].GetLength() + 1) * sizeof(TCHAR));
+				(void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::PREFILE]),
+				(scripts[CSfxPackagerDoc::EScriptType::PREFILE].GetLength() + 1) * sizeof(TCHAR));
 
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_POSTFILE"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::POSTFILE]),
-									 (scripts[CSfxPackagerDoc::EScriptType::POSTFILE].GetLength() + 1) * sizeof(TCHAR));
+				(void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::POSTFILE]),
+				(scripts[CSfxPackagerDoc::EScriptType::POSTFILE].GetLength() + 1) * sizeof(TCHAR));
 
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_SCRIPT_POSTINSTALL"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
-									 (void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::POSTINSTALL]),
-									 (scripts[CSfxPackagerDoc::EScriptType::POSTINSTALL].GetLength() + 1) * sizeof(TCHAR));
-#endif
+				(void *)((LPCTSTR)scripts[CSfxPackagerDoc::EScriptType::POSTINSTALL]),
+				(scripts[CSfxPackagerDoc::EScriptType::POSTINSTALL].GetLength() + 1) * sizeof(TCHAR));
 
 			SFixupResourceData furd;
 			ZeroMemory(&furd, sizeof(SFixupResourceData));
@@ -681,20 +803,31 @@ bool SetupSfxExecutable(const TCHAR *filename, CSfxPackagerDoc *pDoc, HANDLE &hF
 			bresult = UpdateResource(hbur, _T("SFX"), _T("SFX_FIXUPDATA"), MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT), &furd, sizeof(SFixupResourceData));
 
 			bresult = EndUpdateResource(hbur, FALSE);
-		}
+			if (!bresult)
+			{
+				CString error;
+				error.Format(_T("ERROR: Committing executable resources failed (Win32 error %lu).\r\n"), GetLastError());
+				pDoc->LogMessage(COutputWnd::OT_BUILD, error);
 
-		if (pverinfo)
-		{
-			free(pverinfo);
-			pverinfo = nullptr;
+				return false;
+			}
 		}
 	}
 
 	hFile = CreateFile(filename, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	LARGE_INTEGER p = {0}, z = {0};
-	SetFilePointerEx(hFile, z, &p, FILE_END);
+	if (hFile == INVALID_HANDLE_VALUE)
+		return false;
 
-	return (hFile != INVALID_HANDLE_VALUE);
+	LARGE_INTEGER p = {0}, z = {0};
+	if (!SetFilePointerEx(hFile, z, &p, FILE_END))
+	{
+		CloseHandle(hFile);
+		hFile = INVALID_HANDLE_VALUE;
+
+		return false;
+	}
+
+	return true;
 }
 
 bool FixupSfxExecutable(CSfxPackagerDoc *pDoc, const TCHAR *filename, const TCHAR *launchcmd, bool span, UINT32 filecount)
@@ -825,6 +958,10 @@ bool FixupSfxExecutable(CSfxPackagerDoc *pDoc, const TCHAR *filename, const TCHA
 			if (!theApp.m_PasswordOverride.empty() || (ppassword && ppassword->AsString() && (*(ppassword->AsString()) != _T('\0'))))
 				flags |= SFX_FLAG_ENCRYPTED;
 
+			auto puninstall = (*(pDoc->m_Props))[CSfxPackagerDoc::EDOCPROP::INCLUDE_UNINSTALLER];
+			if (puninstall && puninstall->AsBool())
+				flags |= SFX_FLAG_UNINSTALL;
+
 			furd->m_Flags = flags;
 			furd->m_SpaceRequired = pDoc->m_UncompressedSize;
 
@@ -939,16 +1076,14 @@ public:
 		m_hFile = INVALID_HANDLE_VALUE;
 		if (!SetupSfxExecutable(m_BaseFilename, m_pDoc, m_hFile, 0))
 		{
-			CMainFrame *pmf = (CMainFrame *)(AfxGetApp()->m_pMainWnd);
-			pmf->GetOutputWnd().AppendMessage(COutputWnd::OT_BUILD, _T("SFX setup failed; your output exe may be locked or the directory set to read-only.\r\n"));
+			m_pDoc->LogMessage(COutputWnd::OT_BUILD,
+							   _T("SFX setup failed; check the preceding error and output file permissions.\r\n"));
+			return;
 		}
-
-		ASSERT(m_hFile != INVALID_HANDLE_VALUE);
 
 		CloseHandle(m_hFile);
 
 		m_hFile = CreateFile(m_CurrentFilename, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-		ASSERT(m_hFile != INVALID_HANDLE_VALUE);
 	}
 
 	virtual ~CExtArcHandle() { }
@@ -1002,10 +1137,10 @@ public:
 		m_hFile = INVALID_HANDLE_VALUE;
 		if (!SetupSfxExecutable(m_BaseFilename, m_pDoc, m_hFile, 0))
 		{
-			CMainFrame *pmf = (CMainFrame *)(AfxGetApp()->m_pMainWnd);
-			pmf->GetOutputWnd().AppendMessage(COutputWnd::OT_BUILD, _T("SFX setup failed; your output exe may be locked or the directory set to read-only.\r\n"));
+			m_pDoc->LogMessage(COutputWnd::OT_BUILD,
+							   _T("SFX setup failed; check the preceding error and output file permissions.\r\n"));
+			return;
 		}
-		ASSERT(m_hFile != INVALID_HANDLE_VALUE);
 	}
 
 	virtual ~CSfxHandle() { }
@@ -1124,6 +1259,12 @@ CSfxPackagerDoc::CSfxPackagerDoc()
 			p->SetString(_T(""));
 		}
 
+		if ((p = m_Props->CreateProperty(_T("Settings\\Include Uninstaller"), EDOCPROP::INCLUDE_UNINSTALLER)) != nullptr)
+		{
+			p->SetBool(false);
+			p->SetAspect(props::IProperty::PROPERTY_ASPECT::PA_BOOL_YESNO);
+		}
+
 		if ((p = m_Props->CreateProperty(_T("Appearance\\Caption"), EDOCPROP::CAPTION)) != nullptr)
 		{
 			p->SetString(_T("My Setup"));
@@ -1174,6 +1315,11 @@ CSfxPackagerDoc::CSfxPackagerDoc()
 		{
 			p->SetBool(false);
 			p->SetAspect(props::IProperty::PROPERTY_ASPECT::PA_BOOL_YESNO);
+		}
+
+		if ((p = m_Props->CreateProperty(_T("Metadata\\Company"), EDOCPROP::VERSION_COMPANY)) != nullptr)
+		{
+			p->SetString(_T(""));
 		}
 
 		if ((p = m_Props->CreateProperty(_T("Metadata\\Copyright"), EDOCPROP::VERSION_COPYRIGHT)) != nullptr)
@@ -1291,9 +1437,14 @@ const TCHAR *CSfxPackagerDoc::GetPropertyDescription(props::FOURCHARCODE propert
 		case EDOCPROP::VERSION_PRODUCTNAME:
 			return _T("Sets the Product Name field in the installer executable version info, as visible from the Properties->Details tab in Windows Explorer");
 
+		case EDOCPROP::VERSION_COMPANY:
+			return _T("Sets the Company field in the installer executable version info, as visible from the Properties->Details tab in Windows Explorer");
+
 		case EDOCPROP::PASSWORD:
 			return _T("An optional password to encrypt the archive with using SHA-256. If you enter one, the user will be prompted to enter it in the extraction process.");
 
+		case EDOCPROP::INCLUDE_UNINSTALLER:
+			return _T("Optionally include and register uninstaller.");
 
 		case EFILEPROP::FILENAME:
 			return _T("The name of the file that will be installed (note: this can be different than the name of the source file)");
@@ -1393,9 +1544,9 @@ BOOL CSfxPackagerDoc::EnumLangsFunc(HMODULE hModule, LPCTSTR lpType, LPCTSTR lpN
 {
 	CSfxPackagerDoc *_this = (CSfxPackagerDoc *)lParam;
 
-	HANDLE hResInfo = FindResourceEx(hModule, lpType, lpName, wLang); 
-	
-	return TRUE; 
+	HANDLE hResInfo = FindResourceEx(hModule, lpType, lpName, wLang);
+
+	return TRUE;
 }
 
 DWORD CSfxPackagerDoc::RunCreateSFXPackage(LPVOID param)
@@ -1511,7 +1662,9 @@ bool CSfxPackagerDoc::AddFileToArchive(CSfxPackagerView *pview, IArchiver *parc,
 		_tcscat(local_dstpath, dstfilename);
 
 		dp = local_dstpath;
-		while (dp && *(dp++)) { if (*dp == _T('/')) *dp = _T('\\'); }
+		while (dp && *(dp++)) {
+			if (*dp == _T('/')) *dp = _T('\\');
+		}
 
 		parc->AddFile(srcspec, local_dstpath, nullptr, nullptr, prefile_scriptsnippet, postfile_scriptsnippet);
 
@@ -1797,6 +1950,15 @@ bool CSfxPackagerDoc::CreateSFXPackage(const TCHAR *filename, CSfxPackagerView *
 					pah = new CExtArcHandle(fullfilename, this);
 					break;
 			}
+		}
+
+		// Abort rather than create an archive around an invalid SFX handle.
+		if (!pah || pah->GetHandle() == INVALID_HANDLE_VALUE)
+		{
+			if (pah)
+				pah->Release();
+			LogMessage(COutputWnd::OT_BUILD, _T("ERROR: Unable to initialize package output.\r\n"));
+			return false;
 		}
 
 		auto ppassword = (*m_Props)[CSfxPackagerDoc::EDOCPROP::PASSWORD];
@@ -2372,7 +2534,8 @@ void CSfxPackagerDoc::ReadSettings(genio::IParserT *gp)
 				gp->NextToken();
 				if (gp->IsToken(_T("settings")))
 				{
-					while (gp->NextToken() && !gp->IsToken(_T(">"))) { }
+					while (gp->NextToken() && !gp->IsToken(_T(">"))) {
+					}
 					break;
 				}
 			}
@@ -2485,7 +2648,8 @@ void CSfxPackagerDoc::ReadScripts(genio::IParserT *gp)
 				gp->NextToken();
 				if (gp->IsToken(_T("scripts")))
 				{
-					while (gp->NextToken() && !gp->IsToken(_T(">"))) { }
+					while (gp->NextToken() && !gp->IsToken(_T(">"))) {
+					}
 					break;
 				}
 			}
@@ -2519,7 +2683,8 @@ void CSfxPackagerDoc::ReadFiles(genio::IParserT *gp)
 				UINT handle = AddFile(name.c_str(), src.c_str(), dst.c_str(), exclude.c_str(), prefile_scriptsnippet.c_str(), postfile_scriptsnippet.c_str());
 			}
 
-			while (gp->NextToken() && !gp->IsToken(_T(">"))) { }
+			while (gp->NextToken() && !gp->IsToken(_T(">"))) {
+			}
 		}
 		else if (gp->IsToken(_T("name")))
 		{
@@ -2576,7 +2741,7 @@ void CSfxPackagerDoc::ReadProject(genio::IParserT *gp)
 			{
 				if (gp->IsToken(_T("settings")))
 				{
-					
+
 					ReadSettings(gp);
 				}
 				else if (gp->IsToken(_T("scripts")))
@@ -2648,7 +2813,7 @@ void CSfxPackagerDoc::Serialize(CArchive& ar)
 			if (pbuf)
 				WideCharToMultiByte(CP_UTF8, 0, (LPCTSTR)s, -1, pbuf, nLen, NULL, NULL);
 #else
-		pbuf = (LPCTSTR)s;
+			pbuf = (LPCTSTR)s;
 #endif
 
 			if (pbuf)
@@ -2792,7 +2957,7 @@ void CSfxPackagerDoc::Serialize(CArchive& ar)
 									file_end++;
 								}
 							}
-					
+
 						}
 
 						if (scripts_start)
@@ -2847,7 +3012,7 @@ void CSfxPackagerDoc::OnDrawThumbnail(CDC& dc, LPRECT lprcBounds)
 	CString strText = _T("TODO: implement thumbnail drawing here");
 	LOGFONT lf;
 
-	CFont* pDefaultGUIFont = CFont::FromHandle((HFONT) GetStockObject(DEFAULT_GUI_FONT));
+	CFont* pDefaultGUIFont = CFont::FromHandle((HFONT)GetStockObject(DEFAULT_GUI_FONT));
 	pDefaultGUIFont->GetLogFont(&lf);
 	lf.lfHeight = 36;
 

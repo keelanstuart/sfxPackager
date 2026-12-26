@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "sfx.h"
 #include "HttpDownload.h"
+#include <shlobj.h>
+#include <shlwapi.h>
 #include <chrono>
 #include <ctime>
 
@@ -12,7 +14,7 @@ extern bool FLZACreateDirectories(const TCHAR *dir);
 // ******************************************************************************
 
 HRESULT CreateShortcut(const TCHAR *targetFile, const TCHAR *targetArgs, const TCHAR *linkFile, const TCHAR *description,
-					   int showMode, const TCHAR *curDir, const TCHAR *iconFile, int iconIndex)
+					   int showMode, const TCHAR *curDir, const TCHAR *iconFile, int iconIndex, bool overwriteExisting = true)
 {
 	HRESULT hr = E_INVALIDARG;
 
@@ -53,10 +55,40 @@ HRESULT CreateShortcut(const TCHAR *targetFile, const TCHAR *targetArgs, const T
 						*c = L'\\';
 				PathRemoveFileSpec(crpath);
 				PathRemoveBackslash(crpath);
-				FLZACreateDirectories(crpath);
+				bool ready = true;
+				bool existed = PathFileExists(fn) != FALSE;
+				if (existed && !overwriteExisting)
+					ready = false;
+				else if (theApp.m_InstallJournal.Active())
+					ready = theApp.m_InstallJournal.PrepareFile(fn);
+				else
+					FLZACreateDirectories(crpath);
 				free(crpath);
 
-				hr = pf->Save(fn, TRUE);
+				if (ready && !existed && theApp.m_InstallJournal.Active())
+				{
+					// Save a new link to a unique sibling, then publish it without
+					// overwriting anything that appeared at the destination.
+					GUID guid = {};
+					wchar_t id[40] = {};
+					if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, id, _countof(id)))
+						hr = E_FAIL;
+					else
+					{
+						std::wstring temporary = CInstallJournal::Parent(CInstallJournal::Absolute(fn)) + L"\\" + id + L".lnk";
+						hr = pf->Save(temporary.c_str(), FALSE);
+						if (SUCCEEDED(hr))
+						{
+							if (!MoveFileExW(temporary.c_str(), fn, MOVEFILE_WRITE_THROUGH))
+								hr = HRESULT_FROM_WIN32(GetLastError());
+							else if (!theApp.m_InstallJournal.RecordShortcut(fn))
+								hr = E_FAIL;
+						}
+						DeleteFileW(temporary.c_str());
+					}
+				}
+				else
+					hr = ready ? pf->Save(fn, TRUE) : E_FAIL;
 				pf->Release();
 			}
 			pl->Release();
@@ -126,7 +158,8 @@ void scCreateDirectoryTree(CScriptVar *c, void *userdata)
 	bool create_result = TRUE;
 	if (!theApp.m_TestOnlyMode)
 	{
-		create_result = FLZACreateDirectories(path.c_str());
+		create_result = theApp.m_InstallJournal.Active() ?
+			theApp.m_InstallJournal.CreateDirectories(path.c_str()) : FLZACreateDirectories(path.c_str());
 	}
 
 	CScriptVar *ret = c->getReturnVar();
@@ -475,6 +508,89 @@ void scCreateShortcut(CScriptVar *c, void *userdata)
 	CScriptVar *pret = c->getReturnVar();
 	if (pret)
 		pret->setInt(!hr ? 1 : 0);
+}
+
+
+// Create a conventional Uninstall.lnk in the author's chosen program group.
+// Relative names are relative to the correct Windows Programs known folder,
+// not the installer's working directory. Absolute folder paths are also valid.
+void scCreateUninstallShortcut(CScriptVar *c, void *userdata)
+{
+	CScriptVar *ret = c->getReturnVar();
+	if (ret)
+		ret->setInt(0);
+
+	if (theApp.m_TestOnlyMode || !theApp.m_InstallJournal.Active() || !theApp.m_InstallJournal.Healthy())
+		return;
+
+	CScriptVar *pfolder = c->getParameter(_T("startfolder"));
+	if (!pfolder)
+		return;
+
+	tstring folder, expanded;
+	if (!ReplaceEnvironmentVariables(pfolder->getString(), expanded) || !ReplaceRegistryKeys(expanded, folder) || folder.empty())
+		return;
+
+	std::replace(folder.begin(), folder.end(), _T('/'), _T('\\'));
+
+	if (PathIsRelative(folder.c_str()))
+	{
+		PWSTR programs = nullptr;
+		HRESULT hr = SHGetKnownFolderPath(theApp.m_InstallJournal.MachineWide() ? FOLDERID_CommonPrograms : FOLDERID_Programs,
+			0, nullptr, &programs);
+
+		if (FAILED(hr) || !programs)
+		{
+			CoTaskMemFree(programs);
+			return;
+		}
+
+		tstring root = CInstallJournal::Absolute(programs);
+		CoTaskMemFree(programs);
+		if (root.empty())
+			return;
+
+		root += _T("\\");
+		folder = CInstallJournal::Absolute((root + folder).c_str());
+
+		// A relative group must resolve to a child of Programs, not escape it.
+		if (folder.size() <= root.size() ||
+			(CompareStringOrdinal(folder.c_str(), (int)root.size(), root.c_str(), (int)root.size(), TRUE) != CSTR_EQUAL))
+			return;
+	}
+	else
+	{
+		// Reject drive-relative (C:folder) and root-relative (\folder) paths.
+		if (folder.size() < 3 || folder[1] != _T(':') || folder[2] != _T('\\'))
+			return;
+
+		folder = CInstallJournal::Absolute(folder.c_str());
+	}
+
+	tstring link = folder + _T("\\Uninstall");
+	if (pfolder->getString().length())
+	{
+		link += _T(" ");
+		link += pfolder->getString();
+	}
+	link += _T(".lnk");
+
+	if (link.length() >= MAX_PATH)
+		return;
+
+	tstring target = theApp.m_InstallJournal.Directory() + _T("\\sfxUninstall.exe");
+	tstring description = _T("Uninstall ") + pfolder->getString();
+
+	if (!PathFileExists(target.c_str()))
+		return;
+
+	// Existing shortcut creation records the new link and any new directories.
+	// Never replace a preexisting Uninstall.lnk, which may belong to another installation.
+	HRESULT hr = CreateShortcut(target.c_str(), _T(""), link.c_str(), description.c_str(),
+		SW_SHOWNORMAL, theApp.m_InstallJournal.Directory().c_str(), nullptr, -1, false);
+
+	if (ret)
+		ret->setInt(SUCCEEDED(hr) ? 1 : 0);
 }
 
 
@@ -962,8 +1078,11 @@ void scDownloadFile(CScriptVar *c, void *userdata)
 
 	if (purl && pfile)
 	{
-		CHttpDownloader dl;
-		result = dl.DownloadHttpFile(purl->getString().c_str(), pfile->getString().c_str(), _T(""));
+		if (theApp.m_TestOnlyMode) result = TRUE;
+		else {
+			CHttpDownloader dl;
+			result = dl.DownloadHttpFile(purl->getString().c_str(), pfile->getString().c_str());
+		}
 	}
 
 	CScriptVar *ret = c->getReturnVar();
