@@ -63,11 +63,15 @@ Build your project once and rebuild it whenever your application changes. Files,
 
 * **SHA-256 Encryption** - Add a password to protect your archives with SHA-256 encryption.
 
+* **Uninstall Support** - Optionally journals and undoes file / directory operations automatically; registers uninstaller with Windows.
+
 * **"TEST ONLY" mode** - Run the complete installation process without making filesystem changes, making it easy to verify destinations and script behavior before deploying.
 
 * **Drag-and-drop packaging** - Add and organize files without maintaining complicated packaging scripts or manifests.
 
 * **Script-defined installer options** - Define custom properties in your initialization script and sfxPackager automatically exposes them to users in the configuration dialog; retrieve their values later during installation.
+
+* **Script function wizard** - Bring up a modeless wizard to help fill out and insert script functions in the editor.
 
 * **Dynamic paths** - Use Windows environment variables and Registry values when constructing installation paths.
 
@@ -97,8 +101,8 @@ For a more complete reference:
 
 ## Philosophy
 
-sfxPackager is intended to occupy the space between two extremes: installer systems that are easy to use but difficult to customize, and overly-complicated installer frameworks that effectively require you to become an installer engineer.
+sfxPackager aims to be an installer systems that is easy to use and customize, without overly-complicated frameworks that effectively require you to become an installer engineer.
 
-**Start visually. Script what needs scripting. Build a small, self-contained installer.**
+**Start visually and only script what needs scripting. Be efficient and effective; as simple as possible and no simpler.**
 
 That's it.
